@@ -10,17 +10,116 @@ function haversine(lat1, lon1, lat2, lon2) {
 	return 2 * R * Math.asin(Math.sqrt(a));
 }
 
+// 角度 → ラジアン
+function toRad(deg) {
+  return (deg * Math.PI) / 180;
+}
+
+// 2点間の距離 [m]
+function haversine(lat1, lng1, lat2, lng2) {
+  const R = 6371000; // 地球半径[m]
+  const φ1 = toRad(lat1);
+  const φ2 = toRad(lat2);
+  const Δφ = toRad(lat2 - lat1);
+  const Δλ = toRad(lng2 - lng1);
+
+  const a =
+    Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+    Math.cos(φ1) * Math.cos(φ2) *
+    Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+// ★ 追加: 2点間の方位（北=0, 時計回り, ラジアン）
+function computeHeadingRad(lat1, lng1, lat2, lng2) {
+  const φ1 = toRad(lat1);
+  const φ2 = toRad(lat2);
+  const Δλ = toRad(lng2 - lng1);
+
+  const y = Math.sin(Δλ) * Math.cos(φ2);
+  const x =
+    Math.cos(φ1) * Math.sin(φ2) -
+    Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ);
+
+  if (x === 0 && y === 0) {
+    return null;
+  }
+  return Math.atan2(y, x);
+}
+
+// ★ 追加: station.csv からカーナビ用スポットを読み込む
+//   想定ヘッダ: 種類,名称,緯度,経度,...
+// ★ 追加: station.csv からカーナビ用スポットを読み込む
+//   想定ヘッダ: 種類,名称,緯度,経度,...
+function parseNavSpotsCsv(csvText) {
+  if (!csvText) return [];
+
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+
+  if (!lines.length) return [];
+
+  const header = lines[0].split(",");
+
+  // 通常ケース: ヘッダが UTF-8 できちんと読めている場合
+  let idxKind = header.indexOf("種類");
+  let idxName = header.indexOf("名称");
+  let idxLat  = header.indexOf("緯度");
+  let idxLng  = header.indexOf("経度");
+
+  // ★ フォールバック:
+  //   Shift-JIS などでヘッダが文字化けしている場合にも最低限動くように
+  if (idxKind < 0 || idxName < 0 || idxLat < 0 || idxLng < 0) {
+    if (header.length >= 4) {
+      // 0: 種類, 1: 名称, 2: 緯度, 3: 経度 とみなす
+      idxKind = 0;
+      idxName = 1;
+      idxLat  = 2;
+      idxLng  = 3;
+    } else {
+      console.warn("station.csv: ヘッダ解析に失敗しました:", header);
+      return [];
+    }
+  }
+
+  const spots = [];
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(",");
+    if (!cols.length) continue;
+
+    const kind = idxKind >= 0 && idxKind < cols.length ? cols[idxKind].trim() : "";
+    const name = idxName >= 0 && idxName < cols.length ? cols[idxName].trim() : "";
+    const lat  = idxLat  >= 0 && idxLat  < cols.length ? parseFloat(cols[idxLat])  : NaN;
+    const lng  = idxLng  >= 0 && idxLng  < cols.length ? parseFloat(cols[idxLng])  : NaN;
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+    spots.push({ kind, name, lat, lng });
+  }
+
+  // console.log("navSpots loaded:", spots.length, spots[0]);
+  return spots;
+}
+
+
+
 // ==== Global state ====
 const state = {
     datasets: {
-        stations: null,
-        types: [],
-        dests: [],
-        trainTable: [],
-        carIcons: {},
-        platforms: null,   // ★ 追加: 発着番線データ
-        stationIds: null,   // ★ 追加: 駅IDマスタ
-        nonPassengerTypes: null,   // ★ 追加：回送/臨時の細分類
+      stations: null,
+      types: [],
+      dests: [],
+      trainTable: [],
+      carIcons: {},
+      platforms: null,          // ★ 発着番線データ
+      stationIds: null,         // ★ 駅IDマスタ
+      nonPassengerTypes: null,  // ★ 回送/臨時の細分類
+      navSpots: [],             // ★ 追加: カーナビ用スポット一覧（station.csv）
     },
     config: {
         direction: "上り",
@@ -62,6 +161,12 @@ const state = {
         muteUntil: 0,
         lastDepartStation: null,
         lastDepartPrevDist: null,
+        // ★ 発車時刻表示中の駅名
+        departureDisplayStation: null,
+
+        // ★ 190m外へ離れた駅名
+        //   GPS揺れで一度離れた駅の発車時刻に戻るのを防ぐ
+        departureLeftStation: null,
         manualPlatforms: {},
         startupMode: false,         // 起動モード中かどうか
         startupFixed: false,        // 起動モードで一度「現在駅」を確定したか
@@ -89,96 +194,119 @@ const state = {
         autoUndergroundReady: false,   // ★ 上り(練馬→有楽町線) 自動地下切替待機
         lastGpsUpdate: 0,              // ★ GPS更新時刻（色判定用）
         speedOutlierStreak: 0,   // ★ 追加：外れ値が連続した回数
+        headingRad: null,   // ★ 追加: 進行方向（北=0, 時計回り, ラジアン）
+        navAxis: null,      // ★ 追加: 画面用進行方向ベクトル { x, y }
     },
 };
 
-// ==== Load datasets ====
+// ==== 各種 JSON / CSV ロード ====
 async function loadData() {
-    const [
-        stations,
-        types,
-        dests,
-        ttable,
-        carIcons,
-        platforms,
-        stationIds,
-        nonPassengerTypes,  
-    ] = await Promise.all([
-        fetch("./data/stations.json").then((r) => r.json()),
-        fetch("./data/types.json").then((r) => r.json()),
-        fetch("./data/destinations.json").then((r) => r.json()),
-        fetch("./data/train_number_table.json").then((r) => r.json()),
-        fetch("./data/car_icons.json").then((r) => r.json()),
-        fetch("./data/platform.json").then((r) => r.json()),
-        fetch("./data/stationID.json").then((r) => r.json()),
-        fetch("./data/nonpassenger_types.json").then((r) => r.json()),
-    ]);
+  const [
+    stations,
+    types,
+    dests,
+    ttable,
+    carIcons,
+    platforms,
+    stationIds,
+    nonPassengerTypes,
+    navSpotsCsvText,          // ★ 追加
+  ] = await Promise.all([
+    fetch("./data/stations.json").then((r) => r.json()),
+    fetch("./data/types.json").then((r) => r.json()),
+    fetch("./data/destinations.json").then((r) => r.json()),
+    fetch("./data/train_number_table.json").then((r) => r.json()),
+    fetch("./data/car_icons.json").then((r) => r.json()),
+    fetch("./data/platform.json").then((r) => r.json()),
+    fetch("./data/stationID.json").then((r) => r.json()),
+    fetch("./data/nonpassenger_types.json").then((r) => r.json()),
+    fetch("./data/station.csv").then((r) => r.text()),  // ★ 追加
+  ]);
 
-    state.datasets.stations    = stations;
-    state.datasets.types       = types;
-    state.datasets.dests       = dests;
-    state.datasets.trainTable  = ttable;
-    state.datasets.carIcons    = carIcons;
-    state.datasets.platforms   = platforms;
-    state.datasets.stationIds  = stationIds;
-    state.datasets.nonPassengerTypes = nonPassengerTypes; 
+  state.datasets.stations          = stations;
+  state.datasets.types             = types;
+  state.datasets.dests             = dests;
+  state.datasets.trainTable        = ttable;
+  state.datasets.carIcons          = carIcons;
+  state.datasets.platforms         = platforms;
+  state.datasets.stationIds        = stationIds;
+  state.datasets.nonPassengerTypes = nonPassengerTypes;
+
+  // ★ 追加: CSV をパースして navSpots に格納
+  state.datasets.navSpots = parseNavSpotsCsv(navSpotsCsvText);
 }
+
 
 // ==== Speech ====
 function speakOnce(key, text) {
     const rt = state.runtime;
-    if (!rt.started) return;
+    const k = String(key || "");
 
-    // ★追加：地下モード中は地下モード専用の音声（ug_）以外を禁止
+    // ★ 案内開始前は原則しゃべらない
+    //   ただし start_guidance は「開始ボタン押下中の音声初期化」として許可
+    if (!rt.started && k !== "start_guidance") return;
+
+    // ★ 地下モード中は次停車駅表示を消す
+    //   地下モード中は、BAND2には何も表示しない
     if (rt.undergroundMode) {
-        const k = String(key || "");
-        if (!(k.startsWith("ug_") || k.startsWith("test_volume_"))) return;
+        clearNextStopDisplay();
+
+        if (
+            !(
+                k.startsWith("ug_") ||
+                k.startsWith("test_volume_") ||
+                k === "start_guidance"
+            )
+        ) {
+            return;
+        }
     }
 
     if (rt.voiceMuted) return;
-    if (rt.muteUntil && Date.now() < rt.muteUntil) return;
 
     const now = Date.now();
 
-    // ★ 案内開始前（start画面・設定画面など）では一切しゃべらない
-    //   ただし "start_guidance" は案内開始後に使うので例外扱い
-    if (!state.runtime.started && key !== "start_guidance") {
-        return;
-    }
-
     // ★ 案内開始から10秒間は「start_guidance」以外の音声をミュート
     if (
-        key !== "start_guidance" &&
-        state.runtime.muteUntil &&
-        now < state.runtime.muteUntil
+        k !== "start_guidance" &&
+        rt.muteUntil &&
+        now < rt.muteUntil
     ) {
         return;
     }
 
-    const last = state.runtime.lastSpoken[key] || 0;
+    const last = rt.lastSpoken[k] || 0;
     if (now - last < 30000) return; // 30秒抑止
-    state.runtime.lastSpoken[key] = now;
+    rt.lastSpoken[k] = now;
 
     const utter = new SpeechSynthesisUtterance(text);
     utter.lang = "ja-JP";
 
-    // ★ 音量反映（0.0〜1.0）＋一時ミュート
-    let vol = state.config.voiceVolume;
+    // ★ 音量反映
+    //   start_guidance（案内を開始します。）だけは最小音量で発話
+    let vol;
+    if (k === "start_guidance") {
+        vol = 0.01;
+    } else {
+        vol = state.config.voiceVolume;
+    }
 
-    // 「音声停止」ボタン押下中は強制 0
-    if (state.runtime.voiceMuted) {
+    if (rt.voiceMuted) {
         vol = 0;
     }
 
     utter.volume =
         typeof vol === "number" ? Math.min(Math.max(vol, 0), 1) : 1.0;
 
+    // ★ 一部ブラウザで停止状態のままになる対策
+    try {
+        speechSynthesis.resume();
+    } catch (e) {
+        console.warn("speechSynthesis.resume failed:", e);
+    }
+
     speechSynthesis.speak(utter);
 
-    const root = document.getElementById("screen-guidance");
-    if (root && root._speechText) {
-        root._speechText.textContent = text;
-    }
 }
 
 // ★ 列車番号と運転日区分から「回送A」「臨時B」などを取得
@@ -381,6 +509,73 @@ function isJapaneseHoliday(date) {
     return false;
 }
 
+// ==== 1列車限りの手動設定 保存・復元 ====
+// 対象：臨時停車・臨時通過・着発線変更
+// 条件：直前の列車番号と同じ列車番号が再設定された場合だけ復元する
+
+function saveTrainScopedManualSettingsSnapshot() {
+    const rt = state.runtime;
+    const trainNo = String(state.config.trainNo || "").trim();
+
+    if (!trainNo) return;
+
+    rt.lastTrainScopedManualSettings = {
+        trainNo,
+
+        // 臨時停車・臨時通過を含む現在の停車/通過状態
+        passStations: Array.from(rt.passStations || []),
+
+        // 着発線変更
+        manualPlatforms: { ...(rt.manualPlatforms || {}) },
+
+        // 旧仕様・将来拡張用
+        platformChanges: Array.from(rt.platformChanges || []),
+    };
+}
+
+function resetTrainScopedManualSettings() {
+    const rt = state.runtime;
+
+    // 臨時停車・臨時通過
+    rt.passStations = new Set();
+
+    // 着発線変更
+    rt.manualPlatforms = {};
+
+    // 旧仕様・将来拡張用
+    rt.platformChanges = new Set();
+
+    // ★ 注意：
+    // lastTrainScopedManualSettings は消さない。
+    // ここを消すと、同一列番時の引き継ぎができなくなる。
+}
+
+function restoreTrainScopedManualSettingsIfSameTrainNo() {
+    const rt = state.runtime;
+    const snap = rt.lastTrainScopedManualSettings;
+
+    if (!snap) return false;
+
+    const currentTrainNo = String(state.config.trainNo || "").trim();
+    const savedTrainNo = String(snap.trainNo || "").trim();
+
+    if (!currentTrainNo || currentTrainNo !== savedTrainNo) {
+        // 別列車なら、着発線変更だけは明示的に空にしておく
+        rt.manualPlatforms = {};
+        rt.platformChanges = new Set();
+        return false;
+    }
+
+    // 同一列車番号の場合だけ復元
+    rt.passStations = new Set(Array.isArray(snap.passStations) ? snap.passStations : []);
+    rt.manualPlatforms = { ...(snap.manualPlatforms || {}) };
+    rt.platformChanges = new Set(
+        Array.isArray(snap.platformChanges) ? snap.platformChanges : []
+    );
+
+    return true;
+}
+
 // ==== Screens ====
 function screenSettings() {
 	const root = el("div", { class: "screen active", id: "screen-settings" });
@@ -395,6 +590,13 @@ function screenSettings() {
 
 	// 検索ボタン（前半用）
 	const btnSearch = el("button", { class: "btn" }, "検索");
+
+    // 参照ボタン（前半用）
+    const btnReference = el(
+        "button",
+        { class: "btn secondary", type: "button" },
+        "参照",
+    );
 
 	// ---- 上り/下り（方向ボタン） ----
 	let selectedDir = ""; // 初期値
@@ -634,6 +836,180 @@ function screenSettings() {
 		}
 	};
 
+    // ---- 参照モーダル ----
+    const refStatus = el("div", { class: "small train-ref-status" }, "");
+    const refList = el("div", { class: "train-ref-list" });
+
+    const refModal = el("div", { class: "modal", id: "trainRefModal" }, [
+        el("div", { class: "panel train-ref-panel" }, [
+            el("h3", {}, "列車参照"),
+            el("div", { class: "small" }, "表示方向を選択してください。"),
+            el("div", { class: "train-ref-mode-row" }, [
+                el(
+                    "button",
+                    { class: "btn secondary", type: "button", "data-ref-mode": "up" },
+                    "上り",
+                ),
+                el(
+                    "button",
+                    { class: "btn secondary", type: "button", "data-ref-mode": "down" },
+                    "下り",
+                ),
+                el(
+                    "button",
+                    { class: "btn secondary", type: "button", "data-ref-mode": "underground" },
+                    "地下",
+                ),
+            ]),
+            refStatus,
+            refList,
+            el(
+                "button",
+                { class: "btn secondary train-ref-close", type: "button" },
+                "閉じる",
+            ),
+        ]),
+    ]);
+
+    function setDirectionButton(dir) {
+        if (dir !== "上り" && dir !== "下り") return;
+
+        selectedDir = dir;
+        dirButtons.querySelectorAll("button").forEach((b) =>
+            b.classList.remove("active-selected"),
+        );
+
+        const target = dirButtons.querySelector(`button[data-dir="${dir}"]`);
+        if (target) target.classList.add("active-selected");
+    }
+
+    function setSelectValueIfExists(selectEl, value) {
+        if (!selectEl || !value) return false;
+
+        const v = String(value).trim();
+        const found = Array.from(selectEl.options).some((opt) => opt.value === v);
+
+        if (found) {
+            selectEl.value = v;
+            return true;
+        }
+
+        return false;
+    }
+
+    function resetReferenceModal() {
+        refStatus.textContent = "上り・下り・地下のいずれかを選択してください。";
+        refList.innerHTML = "";
+
+        refModal.querySelectorAll("[data-ref-mode]").forEach((btn) => {
+            btn.classList.remove("active-selected");
+            btn.disabled = false;
+        });
+    }
+
+    function applyReferenceTrain(item) {
+        trainNo.value = item.trainNo || "";
+
+        const res = parseTrainNo(trainNo.value.trim());
+
+        if (res) {
+            typeSel.value = res.type;
+            destSel.value = res.dest;
+            setDirectionButton(res.direction);
+        } else {
+            // 列番表で引けない場合は、API側の種別・行先を可能な範囲で入れる
+            setSelectValueIfExists(typeSel, item.type);
+            setSelectValueIfExists(destSel, item.dest);
+
+            if (item.directionApi === "up") {
+                setDirectionButton("上り");
+            } else if (item.directionApi === "down") {
+                setDirectionButton("下り");
+            }
+        }
+
+        refModal.classList.remove("active");
+    }
+
+    async function loadReferenceList(mode) {
+        refList.innerHTML = "";
+
+        refModal.querySelectorAll("[data-ref-mode]").forEach((btn) => {
+            btn.classList.toggle(
+                "active-selected",
+                btn.getAttribute("data-ref-mode") === mode,
+            );
+        });
+
+        const label = getReferenceModeLabel(mode);
+        refStatus.textContent = `${label}の発車列車を取得中...`;
+
+        try {
+            const stationName = await getReferenceStationName(mode);
+            const trains = await fetchReferenceDepartures(stationName, mode);
+
+            refList.innerHTML = "";
+
+            if (!trains.length) {
+                refStatus.textContent = `${stationName}：表示できる列車がありません。`;
+                return;
+            }
+
+            refStatus.textContent = `${stationName}：直近の発車列車`;
+
+            trains.forEach((item) => {
+                const hmsText = item.hms ? item.hms.slice(0, 5) : "--:--";
+                const typeText = item.type || "種別不明";
+                const destText = item.dest || "行先不明";
+
+                const btn = el(
+                    "button",
+                    { class: "btn secondary train-ref-item", type: "button" },
+                    [
+                        el("span", { class: "train-ref-time" }, hmsText),
+                        el("span", { class: "train-ref-no" }, item.trainNo),
+                        el("span", { class: "train-ref-type" }, typeText),
+                        el("span", { class: "train-ref-dest" }, destText),
+                    ],
+                );
+
+                btn.onclick = () => {
+                    applyReferenceTrain(item);
+                };
+
+                refList.appendChild(btn);
+            });
+
+        } catch (e) {
+            refList.innerHTML = "";
+            refStatus.textContent =
+                e && e.message ? e.message : "列車情報を取得できませんでした。";
+        }
+    }
+
+    btnReference.onclick = () => {
+        resetReferenceModal();
+        refModal.classList.add("active");
+    };
+
+    refModal.onclick = (e) => {
+        if (e.target === refModal) {
+            refModal.classList.remove("active");
+            return;
+        }
+
+        if (e.target.classList.contains("train-ref-close")) {
+            refModal.classList.remove("active");
+            return;
+        }
+
+        const modeBtn = e.target.closest("[data-ref-mode]");
+        if (modeBtn) {
+            const mode = modeBtn.getAttribute("data-ref-mode");
+            loadReferenceList(mode);
+        }
+    };
+
     // ---- 実行ボタン ----
     const execBtn = el("button", { class: "btn" }, "実行");
     execBtn.onclick = () => {
@@ -774,7 +1150,10 @@ function screenSettings() {
         el("div", { class: "row" }, [
             el("label", {}, "列車番号"),
             trainNo,
-            btnSearch,
+            el("div", { class: "setting-train-buttons" }, [
+                btnSearch,
+                btnReference,
+            ]),
         ]),
         el("div", { class: "grid2" }, [
             el("div", [el("label", {}, "上り/下り"), dirButtons]),
@@ -798,7 +1177,7 @@ function screenSettings() {
         execBtn,
     );
 
-    root.appendChild(c);
+    root.append(c, refModal);
     return root;
 }
 
@@ -908,10 +1287,11 @@ function typeClass(t) {
 }
 
 function band1RenderCars(elm, show, cars) {
+    if (!elm) return;
+
     // ★ band1 内の「両数エリア」コンテナを取得
     let container = elm.querySelector(".band1-left .cars-wrapper");
     if (!container) {
-        // 念のためフォールバック（古い構造の場合など）
         container = elm;
     }
 
@@ -923,21 +1303,62 @@ function band1RenderCars(elm, show, cars) {
         container.appendChild(img);
     }
 
-    // 2. 両数に対応するアイコンファイルを取得
-    const iconFile = state.datasets.carIcons[cars];
+    const carsKey = String(cars);
+    const iconFile =
+        state.datasets.carIcons[carsKey] ||
+        state.datasets.carIcons[cars];
 
-    // ファイルが見つからない場合は強制的に非表示扱い
+    // ファイルが見つからない場合は非表示
     if (!iconFile) {
-        show = false;
-    } else {
-        img.src = "./data/car_icons/" + iconFile;
+        img.removeAttribute("src");
+        img.dataset.cars = "";
+        img.style.visibility = "hidden";
+        elm.style.visibility = "visible";
+        return;
     }
 
-    // 3. 画像の visibility だけ切り替える
-    img.style.visibility = show ? "visible" : "hidden";
+    const nextSrc = "./data/car_icons/" + iconFile;
+    const currentSrc = img.getAttribute("src") || "";
 
-    // （バンド自体は常に表示）
+    img.alt = `${carsKey}両`;
+    img.dataset.cars = carsKey;
+
+    // ★ 画像を切り替える場合、旧画像が一瞬残らないよう一度隠す
+    if (currentSrc !== nextSrc) {
+        img.style.visibility = "hidden";
+
+        img.onload = () => {
+            // 読み込み完了時点で、別の両数へ切り替わっていない場合だけ表示
+            if (img.dataset.cars === carsKey) {
+                img.style.visibility = show ? "visible" : "hidden";
+            }
+        };
+
+        img.onerror = () => {
+            if (img.dataset.cars === carsKey) {
+                img.style.visibility = "hidden";
+            }
+        };
+
+        img.src = nextSrc;
+    } else {
+        img.style.visibility = show ? "visible" : "hidden";
+    }
+
+    // band1 自体は常に表示
     elm.style.visibility = "visible";
+}
+
+// ★ 案内開始時点で、現在設定されている両数アイコンを必ず描画する
+function renderCurrentCarsIcon() {
+    const root = document.getElementById("screen-guidance");
+    if (!root || !root._band1) return;
+
+    band1RenderCars(
+        root._band1,
+        true,
+        state.config.cars
+    );
 }
 
 
@@ -954,18 +1375,12 @@ function screenGuidance() {
         ]),
     ]);
 
-    // --- Band2: GPS/速度 + 音声表示 ---
+    // --- Band2: 音声表示のみ（お知らせエリア） ---
     const band2 = el("div", { class: "band band2" }, [
-        el("div", { class: "notes gps-row" }, [
-            el("span", { id: "gpsStatus" }, ""),
-            el("span", { id: "gpsSpeed" }, ""),
-        ]),
         el("div", { class: "notes speech", id: "speechText" }, ""),
     ]);
 
     // --- Band3: 左=列番+行先 / 右=駅間表示 ---
-    // 駅間表示の id は、あなたが前回追加した表示ロジックに合わせてください。
-    // （ここでは "betweenStations" に統一しています）
     const band3 = el("div", { class: "band band3" }, [
         el("div", { class: "band3-left" }, [
             el("div", { class: "traininfo" }, [
@@ -978,21 +1393,40 @@ function screenGuidance() {
         ]),
     ]);
 
-    // --- Band4: 発車時刻（旧 band6） ---
+    // --- Band4: 発車時刻 ---
     const band4 = el("div", { class: "band band4" }, [
         el("div", { id: "nextDepart" }, ""),
     ]);
 
-    // --- Band5: メニュー・音声停止・時計・遅延 ---
+    // --- Band5: メニュー・音声停止 ---
     const band5 = el("div", { class: "band band5" }, [
         el("div", { class: "menu-btn", id: "btnMenu" }, "≡"),
         el("button", { class: "btn secondary", id: "btnVoiceMute" }, "音声停止"),
-        el("div", { class: "clock", id: "clock" }, "00:00:00"),
-        el("div", { class: "clock", id: "delayInfo" }, ""),
     ]);
 
-    // ★ 6段目（band6）は廃止：append しない
-    root.append(band1, band2, band3, band4, band5);
+    // --- Band6: 時計・遅延・GPS 状態 ---
+    const band6 = el("div", { class: "band band6" }, [
+        el("div", { class: "clock", id: "clock" }, "00:00:00"),
+        el("div", { class: "clock", id: "delayInfo" }, ""),
+        el("div", { class: "gps-indicator", id: "gpsStatus" }, "GPS"),
+    ]);
+
+    // --- Band7: 空白エリア ---
+    const band7 = el("div", { class: "band band7" }, [
+        // 空白（将来の拡張用）
+    ]);
+
+    // --- 右側 1/4 の共通スペース（縦線路＋赤丸） ---
+    const navWrapper = el("div", { class: "nav-track-wrapper" }, [
+        el("div", { class: "nav-track" }),
+        el("div", { class: "nav-train" }),
+    ]);
+    const sideSpace = el("div", { class: "side-space", id: "guidance-side" }, [
+        navWrapper,
+    ]);
+
+    // ★ grid レイアウト用に band1〜7 + 右側スペースを追加
+    root.append(band1, band2, band3, band4, band5, band6, band7, sideSpace);
 
     // Menu modal（従来通り）
     const modal = el("div", { class: "modal", id: "menuModal" }, [
@@ -1018,25 +1452,27 @@ function screenGuidance() {
 
     // ★ 各要素への参照
     root._band1       = band1;
-    root._gpsStatus   = band2.querySelector("#gpsStatus");
-    root._gpsSpeed    = band2.querySelector("#gpsSpeed");
+    root._gpsStatus   = band6.querySelector("#gpsStatus");   // GPS は band6
     root._speechText  = band2.querySelector("#speechText");
     root._badgeType   = band1.querySelector("#badgeType");
 
-    // ★ 3段目へ移動
+    // ★ 3段目：列番・行先
     root._cellNo      = band3.querySelector("#cellNo");
     root._cellDest    = band3.querySelector("#cellDest");
 
+    // ★ 駅間表示
+    root._segmentInfo = band3.querySelector("#segmentInfo");
 
-    // ★ 駅間表示（地下中は非表示運用）
-    root._segmentInfo = band3.querySelector("#segmentInfo"); // ★追加
-
-    // ★ 発車時刻は 4段目へ
+    // ★ 発車時刻（band4）
     root._nextDepart  = band4.querySelector("#nextDepart");
 
-    root._clock       = band5.querySelector("#clock");
-    root._delayInfo   = band5.querySelector("#delayInfo");
+    // ★ 時計・遅延（band6）
+    root._clock        = band6.querySelector("#clock");
+    root._delayInfo    = band6.querySelector("#delayInfo");
     root._btnVoiceMute = band5.querySelector("#btnVoiceMute");
+    root._sideSpace    = sideSpace;                 // 右側エリア
+    root._navTrack     = navWrapper.querySelector(".nav-track");
+    root._navTrain     = navWrapper.querySelector(".nav-train");
 
     // --- メニュー開閉 ---
     band5.querySelector("#btnMenu").onclick = () => {
@@ -1106,6 +1542,9 @@ function screenGuidance() {
     return root;
 }
 
+
+
+
 // ★ 自動地下待機中の GPS 点滅（黄/灰）
 let gpsBlinkTimer = null;
 let gpsBlinkOn = false;
@@ -1124,11 +1563,8 @@ function applyGpsBlinkColor() {
         s._gpsStatus.textContent = "GPS";
         s._gpsStatus.style.color = color;
     }
-
-    // 速度欄は「待機中は表示したまま」で、色だけ合わせる（見た目統一）
-    if (g && g._gpsSpeed) g._gpsSpeed.style.color = color;
-    if (s && s._gpsSpeed) s._gpsSpeed.style.color = color;
 }
+
 
 function startGpsBlink() {
     if (gpsBlinkTimer) return;
@@ -1170,78 +1606,45 @@ function setGpsStatus(text) {
         stopGpsBlink();
     }
 
-    // 速度表示テキスト（地下モード中は表示しない）
-    const speedText =
-        rt.lastPosition &&
-        typeof rt.speedKmh === "number" &&
-        Number.isFinite(rt.speedKmh)
-            ? `${Math.round(rt.speedKmh)} km/h`
-            : "— km/h";
+    const displayText = text || "";
 
-    // ===== 地下モード中 =====
+    // ===== 地下モード中：黄色固定 =====
     if (rt.undergroundMode) {
-        // 表示文言は「GPS」、色は黄色固定
         if (g && g._gpsStatus) {
             g._gpsStatus.textContent = "GPS";
             g._gpsStatus.style.color = "yellow";
         }
         if (s && s._gpsStatus) {
-            s._gpsStatus.textContent = "GPS";
+            // 開始画面側はメッセージ（「地下モード」など）をそのまま表示
+            s._gpsStatus.textContent = displayText || "GPS";
             s._gpsStatus.style.color = "yellow";
-        }
-
-        // ★ 速度表示は完全に消す
-        if (g && g._gpsSpeed) {
-            g._gpsSpeed.textContent = "";
-            g._gpsSpeed.style.display = "none";
-        }
-        if (s && s._gpsSpeed) {
-            s._gpsSpeed.textContent = "";
-            s._gpsSpeed.style.display = "none";
         }
         return;
     }
 
-    // ===== 地下モードではない =====
-    // 速度欄は表示する（念のため display を戻す）
-    if (g && g._gpsSpeed) {
-        g._gpsSpeed.style.display = "";
-        g._gpsSpeed.textContent = speedText;
-    }
-    if (s && s._gpsSpeed) {
-        s._gpsSpeed.style.display = "";
-        s._gpsSpeed.textContent = speedText;
-    }
-
-    // 地下待機中：文言/色は点滅側が管理（ここでは上書きしない）
+    // ===== 地下待機中：点滅ロジックに委譲 =====
     if (isUndergroundWaiting) {
         applyGpsBlinkColor(); // 初回反映の保険
         return;
     }
 
-    // 通常表示（従来通り：text と GPS更新3秒で色分け）
-    const displayText = text || "";
-
+    // ===== 通常表示 =====
+    // 案内画面：ラベル「GPS」だけを出し、色で状態を表現
+    // 開始画面：従来通りメッセージを表示
     const now = Date.now();
     const ageSec = rt.lastGpsUpdate ? (now - rt.lastGpsUpdate) / 1000 : 999;
     const color = ageSec <= 3 ? "lime" : "red";
 
     if (g && g._gpsStatus) {
-        g._gpsStatus.textContent = displayText;
+        g._gpsStatus.textContent = "GPS";
         g._gpsStatus.style.color = color;
     }
-    if (g && g._gpsSpeed) {
-        g._gpsSpeed.style.color = color;
-    }
-
     if (s && s._gpsStatus) {
-        s._gpsStatus.textContent = displayText;
+        s._gpsStatus.textContent = displayText || "GPS";
         s._gpsStatus.style.color = color;
     }
-    if (s && s._gpsSpeed) {
-        s._gpsSpeed.style.color = color;
-    }
 }
+
 
 
 
@@ -1881,19 +2284,24 @@ function baseIsStopRaw(stationName) {
 
 // ==== 停車駅/通過駅リスト生成（ダイヤ基準） ====
 function buildPassStationList() {
-	const stations = state.datasets.stations;
-	const pass = [];
+    const stations = state.datasets.stations;
+    const pass = [];
 
-	for (const [name] of Object.entries(stations)) {
-		const baseStop = baseIsStop(name); // ダイヤ上の停車かどうか
+    for (const [name] of Object.entries(stations)) {
+        const baseStop = baseIsStop(name); // ダイヤ上の停車かどうか
 
-		// baseStop が false = ダイヤ上は通過駅
-		if (!baseStop) {
-			pass.push(name);
-		}
-	}
+        // baseStop が false = ダイヤ上は通過駅
+        if (!baseStop) {
+            pass.push(name);
+        }
+    }
 
-	state.runtime.passStations = new Set(pass);
+    // まずは通常どおり、今回の列車情報からダイヤ基準の通過駅を作る
+    state.runtime.passStations = new Set(pass);
+
+    // ★ 直前と同一列車番号の場合のみ、
+    //   前回の臨時停車・通過／着発線変更を復元する
+    restoreTrainScopedManualSettingsIfSameTrainNo();
 }
 
 // ==== 路線ごとの駅順（物理順） ====
@@ -2179,6 +2587,281 @@ function extractDepartureHms(detail) {
     return `${hh}:${mm}:${ss}`; // "12:14:00" の形式に整形
 }
 
+// ==== 設定画面：列車参照用ヘルパー ====
+
+// 設定画面の「参照」では、案内中の routeLine ロックを使わず単純に最寄り駅を取る
+function nearestStationForReference(lat, lng) {
+    let best = null;
+    let bestD = 1e12;
+
+    const stations = state.datasets.stations || {};
+    for (const [name, info] of Object.entries(stations)) {
+        if (info.lat == null || info.lng == null) continue;
+
+        const d = haversine(lat, lng, info.lat, info.lng);
+        if (d < bestD) {
+            bestD = d;
+            best = { name, ...info, distance: d };
+        }
+    }
+
+    return best;
+}
+
+function getCurrentGpsPositionForReference() {
+    return new Promise((resolve, reject) => {
+        if (!navigator.geolocation) {
+            reject(new Error("この端末ではGPSを利用できません。"));
+            return;
+        }
+
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                resolve({
+                    lat: pos.coords.latitude,
+                    lng: pos.coords.longitude,
+                });
+            },
+            (err) => {
+                let msg = "現在地を取得できませんでした。";
+                if (err && err.code === 1) {
+                    msg = "GPSの利用が許可されていません。ブラウザの位置情報許可を確認してください。";
+                } else if (err && err.code === 2) {
+                    msg = "現在地を取得できませんでした。電波状態や位置情報設定を確認してください。";
+                } else if (err && err.code === 3) {
+                    msg = "GPS取得がタイムアウトしました。もう一度参照してください。";
+                }
+                reject(new Error(msg));
+            },
+            {
+                enableHighAccuracy: true,
+                timeout: 10000,
+                maximumAge: 0,
+            },
+        );
+    });
+}
+
+async function getReferenceStationName(mode) {
+    // 地下はGPSに関係なく小竹向原固定
+    if (mode === "underground") {
+        return "小竹向原";
+    }
+
+    const pos = await getCurrentGpsPositionForReference();
+    const ns = nearestStationForReference(pos.lat, pos.lng);
+
+    if (!ns || !ns.name) {
+        throw new Error("最寄り駅を判定できませんでした。");
+    }
+
+    return ns.name;
+}
+
+function getReferenceDirectionApi(mode) {
+    if (mode === "up") return "up";
+    if (mode === "down") return "down";
+
+    // 地下は小竹向原駅の全方向を候補にする
+    return null;
+}
+
+function getReferenceModeLabel(mode) {
+    if (mode === "up") return "上り";
+    if (mode === "down") return "下り";
+    if (mode === "underground") return "地下";
+    return "";
+}
+
+function readAnyField(obj, keys) {
+    if (!obj) return "";
+
+    for (const k of keys) {
+        const v = obj[k];
+        if (v != null && String(v).trim() !== "") {
+            return String(v).trim();
+        }
+    }
+
+    return "";
+}
+
+function normalizeReferenceDirection(v) {
+    const s = String(v || "").trim();
+
+    if (s === "up" || s === "上り") return "up";
+    if (s === "down" || s === "下り") return "down";
+
+    return "";
+}
+
+function directionMatchesReferenceMode(directionValue, mode) {
+    const required = getReferenceDirectionApi(mode);
+
+    // 地下は方向で絞らない
+    if (!required) return true;
+
+    const actual = normalizeReferenceDirection(directionValue);
+
+    // API側に方向が無い場合は、安全側で候補に残す
+    if (!actual) return true;
+
+    return actual === required;
+}
+
+function hmsToSeconds(hms) {
+    if (!hms) return null;
+
+    const m = String(hms).match(/^(\d{2}):(\d{2}):(\d{2})$/);
+    if (!m) return null;
+
+    return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+}
+
+function departureRankFromNow(hms) {
+    const sec = hmsToSeconds(hms);
+    if (sec == null) return Number.MAX_SAFE_INTEGER;
+
+    const now = new Date();
+    const nowSec =
+        now.getHours() * 3600 +
+        now.getMinutes() * 60 +
+        now.getSeconds();
+
+    return (sec - nowSec + 86400) % 86400;
+}
+
+// 駅の発車一覧APIから、設定画面参照用の列車候補を取得する
+async function fetchReferenceDepartures(stationName, mode) {
+    const stationId = getStationIdByName(stationName);
+    if (!stationId) {
+        throw new Error(`${stationName}の駅IDが見つかりません。`);
+    }
+
+    const url = `https://train.seibuapp.jp/trainfo-api/ti/v1.0/stations/${stationId}/departures`;
+    const res = await fetch(url);
+
+    if (!res.ok) {
+        throw new Error("発車情報APIの取得に失敗しました。");
+    }
+
+    const data = await res.json();
+
+    const depList =
+        data.departure ||
+        data.departures ||
+        data["出発"] ||
+        [];
+
+    const map = new Map();
+
+    for (const dep of depList) {
+        const details =
+            dep.detail ||
+            dep.details ||
+            dep["detail"] ||
+            [];
+
+        for (const d of details) {
+            // dep側に発車時刻、detail側に列車番号などが入る場合があるため結合
+            const src = { ...dep, ...d };
+
+            const directionRaw = readAnyField(src, [
+                "direction",
+                "方向",
+            ]);
+
+            if (!directionMatchesReferenceMode(directionRaw, mode)) {
+                continue;
+            }
+
+            const trainNo = readAnyField(src, [
+                "trainNo",
+                "列車番号",
+                "列番",
+            ]);
+
+            if (!trainNo) continue;
+
+            const hms = extractDepartureHms(src);
+            if (!hms) continue;
+
+            // ★ train_number_table.json 由来の列車情報を優先
+            const parsed = parseTrainNo(trainNo);
+
+            // ★ 種別は必ず列車番号表を優先
+            const typeFromTable = parsed && parsed.type
+                ? normalizeTypeName(parsed.type)
+                : "";
+
+
+            const typeFromApi = normalizeTypeName(readAnyField(src, [
+                "type",
+                "typeName",
+                "trainType",
+                "trainTypeName",
+                "種別",
+                "列車種別",
+            ]));
+
+            const destFromApi = readAnyField(src, [
+                "dest",
+                "destination",
+                "destinationName",
+                "toStationName",
+                "toStation",
+                "行先",
+                "行先駅名",
+            ]);
+
+            // ★ 種別は列車番号表を優先、行先はAPI側を使用
+            const type = typeFromTable || typeFromApi || "";
+            const dest = destFromApi || "";
+
+            const directionApi =
+                parsed && parsed.direction === "上り"
+                    ? "up"
+                    : parsed && parsed.direction === "下り"
+                        ? "down"
+                        : normalizeReferenceDirection(directionRaw);
+
+            // 同一列車が重複して返る場合の重複排除
+            const key = `${trainNo}_${hms}_${directionApi || ""}`;
+            if (map.has(key)) continue;
+
+            map.set(key, {
+                trainNo,
+                type,
+                dest,
+                hms,
+                directionApi,
+                stationName,
+
+                // ★ 発車時刻順ソート用
+                sortRank: departureRankFromNow(hms),
+            });
+        }
+    }
+
+    return Array.from(map.values())
+        // ★ 上から発車時刻順に並べる
+        .sort((a, b) => {
+            const ar = Number.isFinite(a.sortRank)
+                ? a.sortRank
+                : Number.MAX_SAFE_INTEGER;
+            const br = Number.isFinite(b.sortRank)
+                ? b.sortRank
+                : Number.MAX_SAFE_INTEGER;
+
+            if (ar !== br) return ar - br;
+
+            // 同一時刻の場合は列車番号順で安定化
+            return String(a.trainNo).localeCompare(String(b.trainNo), "ja");
+        })
+        .slice(0, 20);
+}
+
+
 
 // ★ 次の停車駅の発車時刻を取得して表示
 async function fetchAndShowNextDeparture(nextStationName) {
@@ -2186,6 +2869,9 @@ async function fetchAndShowNextDeparture(nextStationName) {
     if (!root || !root._nextDepart) return;
 
     const el = root._nextDepart;
+
+    // ★ 現在、発車時刻欄で扱っている駅名を記録
+    state.runtime.departureDisplayStation = nextStationName || null;
 
     // いったん消してから更新
     el.textContent = "";
@@ -2289,6 +2975,9 @@ function enterUndergroundMode(source) {
     rt.undergroundMode = true;
     rt.undergroundSource = source || null;
     rt.undergroundLastToStationName = null;
+
+    // ★ 地下モード中はBAND2の次停車駅表示を消す
+    clearNextStopDisplay();
 
     // 有楽町線として固定
     rt.routeLine = "yuraku";
@@ -2436,6 +3125,39 @@ function getEffectivePlatformForStation(stationName) {
         return overrides[stationName];   // 例: "1" "2" など
     }
     return getPlatformForStation(stationName);
+}
+
+// ==== 8両停止位置案内用 ====
+// stations.json の up8pos / down8pos を基本にしつつ、
+// 駅・方向・番線ごとの特例がある場合だけ上書きする
+function getEightCarStopPositionForStation(ns) {
+    if (!ns || !ns.name) return null;
+
+    const stationName = ns.name;
+    const direction = state.config.direction;
+
+    const basePos =
+        direction === "上り"
+            ? ns.up8pos
+            : ns.down8pos;
+
+    // ★ 清瀬駅特例
+    //   上り8両は通常「中央」だが、1番線進入時だけ「奥」と案内する
+    //   getEffectivePlatformForStation() を使うことで、
+    //   platform.json の標準番線と手動の着発線変更の両方を反映する
+    if (
+        stationName === "清瀬" &&
+        direction === "上り" &&
+        state.config.cars === 8
+    ) {
+        const platform = getEffectivePlatformForStation(stationName);
+
+        if (String(platform) === "1") {
+            return "奥";
+        }
+    }
+
+    return basePos || null;
 }
 
 // ==== 番線が「着発線変更」されているかどうか ====
@@ -2775,6 +3497,8 @@ function startGuidance() {
     rt.lastDepartStation = null;
     rt.lastDepartPrevDist = null;
     rt.lastStopDistance = null;
+    rt.departureDisplayStation = null;
+    rt.departureLeftStation = null;
     // ★ 追加：速度算出の履歴・外れ値連続カウンタもリセット
     gpsSpeedHistory.length = 0;
     rt.speedOutlierStreak = 0;
@@ -2788,9 +3512,8 @@ function startGuidance() {
 
     // ★ UI の残りもリセット（遅延表示・次発時刻・音声表示・GPS表示）
     if (g) {
-        if (g._speechText) g._speechText.textContent = "";
+        clearNextStopDisplay();
         if (g._gpsStatus)  g._gpsStatus.textContent  = "GPS";
-        if (g._gpsSpeed)   g._gpsSpeed.textContent   = "— km/h";
         if (g._delayInfo) {
             g._delayInfo.textContent = "";
             g._delayInfo.style.visibility = "hidden";
@@ -2799,10 +3522,19 @@ function startGuidance() {
         clearSegmentDisplay(); 
     }
 
+    // ★ BAND2表示試験用
+    //   試験終了後は showBand2TestDisplay() の呼び出しを削除する
+    setTimeout(() => {
+        showBand2TestDisplay();
+    }, 0);
+
     // ★ 案内画面中は画面消灯を防止
     requestWakeLock();
 
     renderGuidance();
+
+    // ★ 開始ボタン押下中に一度発話し、ブラウザの音声合成を初期化する
+    speakOnce("start_guidance", "案内を開始します。");
 
     // 時計表示
     clockTimer = setInterval(() => {
@@ -2820,42 +3552,69 @@ function startGuidance() {
 
 
 function stopGuidance() {
+    const rt = state.runtime;
+
+    // ★ 案内終了時点の臨時停車・通過／着発線変更を保存
+    //   次回、同じ列車番号が設定された場合だけ復元する
+    saveTrainScopedManualSettingsSnapshot();
+
     // ★ 案内終了：状態リセット＆画面消灯許可
-    state.runtime.started = false;
-    state.runtime.voiceMuted = false;   // ★ 追加
+    rt.started = false;
+    rt.voiceMuted = false;
     releaseWakeLock();
 
-	if (clockTimer) {
-		clearInterval(clockTimer);
-		clockTimer = null;
-	}
+    if (clockTimer) {
+        clearInterval(clockTimer);
+        clockTimer = null;
+    }
+
     // ★ GPSも停止
     stopGpsWatch();
-	
+
     // ★ 遅延情報更新も停止
     stopDelayWatch();
 
     // ★ 途中駅列情変更のタイマーも解除
-    if (state.runtime.midChangeConfirmTimer) {
-        clearTimeout(state.runtime.midChangeConfirmTimer);
-        state.runtime.midChangeConfirmTimer = null;
+    if (rt.midChangeConfirmTimer) {
+        clearTimeout(rt.midChangeConfirmTimer);
+        rt.midChangeConfirmTimer = null;
     }
 
-    state.runtime.midChangeTriggerStation = null;
-    // ★ 追加：GPS点滅停止
+    rt.midChangePending = false;
+    rt.midChangeApplied = false;
+    rt.midChangeArrivalHandled = false;
+    rt.midChangeTriggerStation = null;
+
+    // ★ 現在の runtime 上の手動設定は一旦消す
+    //   ただし lastTrainScopedManualSettings は残す
+    resetTrainScopedManualSettings();
+
+    // ★ GPS点滅停止
     stopGpsBlink();
 }
 
 function renderGuidance() {
-  const root = document.getElementById("screen-guidance");
+    const root = document.getElementById("screen-guidance");
+    if (!root) return;
 
-  // 種別：縦書きバッジ
-  root._badgeType.className =
-    "badge badge-vertical " + typeClass(state.config.type);
-  root._badgeType.textContent = state.config.type;
+    // 種別：縦書きバッジ
+    if (root._badgeType) {
+        root._badgeType.className =
+            "badge badge-vertical " + typeClass(state.config.type);
+        root._badgeType.textContent = state.config.type;
+    }
 
-  root._cellNo.textContent   = state.config.trainNo;
-  root._cellDest.textContent = state.config.dest;
+    if (root._cellNo) {
+        root._cellNo.textContent = state.config.trainNo;
+    }
+
+    if (root._cellDest) {
+        root._cellDest.textContent = state.config.dest;
+    }
+
+    // ★ 通常開始・地下起動に関係なく、
+    //   開始操作時点で正しい両数アイコンを表示する
+    renderCurrentCarsIcon();
 }
 
 
@@ -2895,10 +3654,33 @@ function nearestStation(lat, lng) {
 
 function clearSegmentDisplay() {
     const root = document.getElementById("screen-guidance");
-    if (!root || !root._segmentInfo) return;
-    root._segmentInfo.textContent = "";
-    root._segmentInfo.style.visibility = "hidden";
+    if (!root) return;
+
+    // 旧 BAND3 テキスト（裏用）
+    if (root._segmentInfo) {
+        root._segmentInfo.textContent = "";
+        root._segmentInfo.style.visibility = "hidden";
+    }
+
+    // 上：向かう駅 B
+    if (root._navSegNext) {
+        root._navSegNext.textContent = "";
+        root._navSegNext.style.display = "none";
+    }
+
+    // 下：遠ざかる駅 A
+    if (root._navSegPrev) {
+        root._navSegPrev.textContent = "";
+        root._navSegPrev.style.display = "none";
+    }
+
+    // 中央：ただいま○○
+    if (root._navCurrentStation) {
+        root._navCurrentStation.textContent = "";
+        root._navCurrentStation.classList.remove("is-visible");
+    }
 }
+
 
 function getLineOrderById(lineId) {
     if (lineId === "main") return MAIN_LINE_ORDER;
@@ -2999,11 +3781,107 @@ function computeCurrentSegmentPair(lat, lng) {
         : { prev: best.b, next: best.a };
 }
 
+// 右側ナビ（縦の線）に、駅名ラベル用の要素を用意する
+function ensureSideSegmentElements(root) {
+    if (!root) return null;
+
+    // すでに作成済みなら再利用
+    if (root._navSegNext && root._navSegPrev && root._navCurrentStation && root._navTrain) {
+        return {
+            segNext: root._navSegNext,
+            segPrev: root._navSegPrev,
+            currentBox: root._navCurrentStation,
+            navTrain: root._navTrain,
+        };
+    }
+
+    const wrapper = root.querySelector(".nav-track-wrapper");
+    if (!wrapper) return null;
+
+    // --- 初回だけ、右側エリアを「上・中央・下」の3バンド構成に組み替える ---
+    let topBand = wrapper.querySelector(".nav-side-top");
+    let middleBand = wrapper.querySelector(".nav-side-middle");
+    let bottomBand = wrapper.querySelector(".nav-side-bottom");
+
+    if (!middleBand) {
+        // まだ旧構造（縦線と赤丸だけ）の場合は、既存要素を中央バンドに移す
+        const track = wrapper.querySelector(".nav-track");
+        const train = wrapper.querySelector(".nav-train");
+
+        topBand = document.createElement("div");
+        topBand.className = "nav-side-band nav-side-top";
+
+        middleBand = document.createElement("div");
+        middleBand.className = "nav-side-middle";
+
+        bottomBand = document.createElement("div");
+        bottomBand.className = "nav-side-band nav-side-bottom";
+
+        if (track) middleBand.appendChild(track);
+        if (train) middleBand.appendChild(train);
+
+        // ラッパー内をいったん空にしてから、3バンドを配置
+        while (wrapper.firstChild) {
+            wrapper.removeChild(wrapper.firstChild);
+        }
+        wrapper.appendChild(topBand);
+        wrapper.appendChild(middleBand);
+        wrapper.appendChild(bottomBand);
+    }
+
+    // 念のため参照をDOMから取り直し
+    topBand = topBand || wrapper.querySelector(".nav-side-top");
+    middleBand = middleBand || wrapper.querySelector(".nav-side-middle");
+    bottomBand = bottomBand || wrapper.querySelector(".nav-side-bottom");
+
+    const navTrain =
+        (middleBand && middleBand.querySelector(".nav-train")) ||
+        wrapper.querySelector(".nav-train");
+
+    // --- 上・下の駅名ラベルと中央の黄色い枠を生成 ---
+    const segNext = document.createElement("div");
+    segNext.className = "nav-seg-label nav-seg-label-next";
+
+    const segPrev = document.createElement("div");
+    segPrev.className = "nav-seg-label nav-seg-label-prev";
+
+    const currentBox = document.createElement("div");
+    currentBox.className = "nav-current-station";
+
+    if (topBand) topBand.appendChild(segNext);
+    if (bottomBand) bottomBand.appendChild(segPrev);
+    if (middleBand) middleBand.appendChild(currentBox);
+
+    // 参照を保存
+    root._navSegNext = segNext;
+    root._navSegPrev = segPrev;
+    root._navCurrentStation = currentBox;
+    root._navTrain = navTrain;
+
+    // 右側ナビを使うので、中央の「A⇒B」テキストは非表示にしておく
+    if (root._segmentInfo) {
+        root._segmentInfo.style.display = "none";
+    }
+
+    return { segNext, segPrev, currentBox, navTrain };
+}
+
+
+
+
 function updateSegmentDisplay(ns, lat, lng) {
     const root = document.getElementById("screen-guidance");
     if (!root || !root._segmentInfo) return;
 
-    // 地下モード中は表示しない
+    const ctx = ensureSideSegmentElements(root);
+    if (!ctx) return;
+
+    const segInfo = root._segmentInfo;
+    const segNextEl = ctx.segNext;      // 上：向かう駅 B
+    const segPrevEl = ctx.segPrev;      // 下：遠ざかる駅 A
+    const currentBox = ctx.currentBox;  // 中央：ただいま○○
+
+    // 地下モード中はすべて非表示
     if (state.runtime.undergroundMode) {
         clearSegmentDisplay();
         return;
@@ -3014,28 +3892,218 @@ function updateSegmentDisplay(ns, lat, lng) {
         updateRouteLock(ns);
     }
 
-    // 駅 200m 圏内は「ただいま駅」
-    if (ns && ns.name && typeof ns.distance === "number" && ns.distance <= 200) {
-        root._segmentInfo.textContent = `ただいま${ns.name}`;
-        root._segmentInfo.style.visibility = "visible";
-        return;
+    // 駅間（A⇔B）の推定
+    let seg = null;
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        seg = computeCurrentSegmentPair(lat, lng);
     }
 
-    // 駅間表示（前駅⇒次駅）
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-        clearSegmentDisplay();
-        return;
-    }
+    // 上下ラベルのクリア用ヘルパー
+    const hideTopBottom = () => {
+        if (segNextEl) {
+            segNextEl.textContent = "";
+            segNextEl.style.display = "none";
+        }
+        if (segPrevEl) {
+            segPrevEl.textContent = "";
+            segPrevEl.style.display = "none";
+        }
+    };
 
-    const seg = computeCurrentSegmentPair(lat, lng);
     if (!seg) {
-        clearSegmentDisplay();
-        return;
+        // 駅間が決められないときは上下ラベルを消す
+        hideTopBottom();
+        if (segInfo) {
+            segInfo.textContent = "";
+            segInfo.style.visibility = "hidden";
+        }
+    } else {
+        // B = next（向かっている駅）を上に表示
+        if (segNextEl) {
+            segNextEl.textContent = seg.next || "";
+            segNextEl.style.display = seg.next ? "block" : "none";
+        }
+        // A = prev（遠ざかる駅）を下に表示
+        if (segPrevEl) {
+            segPrevEl.textContent = seg.prev || "";
+            segPrevEl.style.display = seg.prev ? "block" : "none";
+        }
+
+        // 旧 BAND3 テキストは裏で保持しておく（画面には出さない）
+        if (segInfo) {
+            if (seg.prev && seg.next) {
+                segInfo.textContent = `${seg.prev}⇒${seg.next}`;
+            } else {
+                segInfo.textContent = "";
+            }
+            segInfo.style.visibility = "hidden";
+        }
     }
 
-    root._segmentInfo.textContent = `${seg.prev}⇒${seg.next}`;
-    root._segmentInfo.style.visibility = "visible";
+    // 「ただいま○○」用の縦長ラベルは使用しない（常に非表示）
+    if (currentBox) {
+        currentBox.textContent = "";
+        currentBox.classList.remove("is-visible");
+    }
 }
+
+// ★ カーナビ: 右側 BAND2 の線路上にスポットを配置する
+//   現在位置と「自分がいる駅間の両端駅（prev / next）」の座標から
+//   線路方向の前後（前方=上 / 後方=下）を判定する。
+function updateNavSpotsOnBand2(latitude, longitude) {
+  const root = document.getElementById("screen-guidance");
+  if (!root) return;
+
+  // 右側 BAND2 の線路要素
+  // 既存のレイアウトを想定して .nav-track / #navTrack を探します
+  const trackEl =
+    root._navBand2Track ||
+    root.querySelector(".nav-track") ||
+    root.querySelector("#navTrack");
+
+  if (!trackEl) {
+    // まだ線路 DOM を作っていない場合は何もしない
+    return;
+  }
+
+  const spots = state.datasets.navSpots;
+  if (!Array.isArray(spots) || !spots.length) {
+    // スポット情報なし
+    trackEl.querySelectorAll(".nav-spot").forEach((el) => el.remove());
+    return;
+  }
+
+  // 現在の「駅間 prev / next」を stations.json から推定
+  const seg = computeCurrentSegmentPair(latitude, longitude);
+  if (!seg || !seg.prev || !seg.next) {
+    // 駅間が決められないときは一旦何も描画しない
+    trackEl.querySelectorAll(".nav-spot").forEach((el) => el.remove());
+    return;
+  }
+
+  const stations = state.datasets.stations || {};
+  const prevInfo = stations[seg.prev];
+  const nextInfo = stations[seg.next];
+
+  if (
+    !prevInfo ||
+    !nextInfo ||
+    prevInfo.lat == null ||
+    prevInfo.lng == null ||
+    nextInfo.lat == null ||
+    nextInfo.lng == null
+  ) {
+    // 座標が取れない場合も描画を諦める
+    trackEl.querySelectorAll(".nav-spot").forEach((el) => el.remove());
+    return;
+  }
+
+  // 既存のスポット表示を削除
+  trackEl.querySelectorAll(".nav-spot").forEach((el) => el.remove());
+
+  // ==== ローカル座標系を構築（prev 駅を原点とする）====
+  const lat0 = prevInfo.lat;
+  const lng0 = prevInfo.lng;
+  const baseRad = toRad(lat0);
+  const meterPerLat = 111320; // おおよその値
+  const meterPerLng = meterPerLat * Math.cos(baseRad);
+
+  function toLocal(lat, lng) {
+    return {
+      x: (lng - lng0) * meterPerLng, // 東を +x
+      y: (lat - lat0) * meterPerLat, // 北を +y
+    };
+  }
+
+  // 線分 prev(A) → next(B)
+  const A = toLocal(prevInfo.lat, prevInfo.lng); // ほぼ (0,0)
+  const B = toLocal(nextInfo.lat, nextInfo.lng);
+  const ABx = B.x - A.x;
+  const ABy = B.y - A.y;
+  const len2 = ABx * ABx + ABy * ABy;
+
+  if (!Number.isFinite(len2) || len2 < 1) {
+    // prev / next がほぼ同じ座標 → 方向が定まらないので中止
+    return;
+  }
+
+  const segLen = Math.sqrt(len2);
+
+  // 現在位置 P のパラメータ tP（A を 0, B を 1 としたときの位置）
+  const P = toLocal(latitude, longitude);
+  const tP =
+    ((P.x - A.x) * ABx + (P.y - A.y) * ABy) / len2;
+
+  const maxRange = 600; // [m] 現在位置から半径 600m を表示範囲とする
+  const markers = [];
+
+  const rt = state.runtime;
+  const lockedLine = rt.routeLine;
+  const useRouteFilter = !!lockedLine;
+
+  for (const spot of spots) {
+    if (!spot) continue;
+
+    // 現段階では種類は「駅」のみを想定（CSV が増えたらここで種別分岐）
+    if (spot.kind && spot.kind !== "駅") continue;
+
+    const name = spot.name;
+    if (!name) continue;
+
+    // ルートロック済みなら、現在のルートに属さない駅は除外
+    // （分岐駅での分岐判定を利用）
+    if (useRouteFilter && !stationBelongsToLockedLine(name, lockedLine)) {
+      continue;
+    }
+
+    // 現在位置からの距離 [m]（BAND 全体のスケール用）
+    const dist = haversine(latitude, longitude, spot.lat, spot.lng);
+    if (!Number.isFinite(dist) || dist > maxRange) continue;
+
+    // 線分 prev→next 上での位置関係を、A を基準に判定
+    const S = toLocal(spot.lat, spot.lng);
+    const tS =
+      ((S.x - A.x) * ABx + (S.y - A.y) * ABy) / len2;
+
+    // 現在位置から見た「線路方向の符号付き距離」[m]
+    const along = (tS - tP) * segLen;
+
+    // along > 0 → 前方（進行方向側）、along < 0 → 後方（通過済み側）
+    const sign = along >= 0 ? +1 : -1;
+
+    markers.push({
+      spot,
+      name,
+      dist,
+      sign,
+    });
+  }
+
+  if (!markers.length) return;
+
+  // なるべく近いスポットから描画
+  markers.sort((a, b) => a.dist - b.dist);
+  const maxSpots = 12;
+  const useMarkers = markers.slice(0, maxSpots);
+
+  for (const m of useMarkers) {
+    const ratio = Math.min(m.dist, maxRange) / maxRange; // 0〜1
+
+    // sign = +1 → 上側 (0〜50%), sign = -1 → 下側 (50〜100%)
+    const topPercent = 50 - m.sign * ratio * 50;
+    const clampedTop = Math.max(0, Math.min(100, topPercent));
+
+    const el = document.createElement("div");
+    el.className = "nav-spot nav-spot--station";
+    el.textContent = m.name;
+    el.style.top = `${clampedTop}%`;
+
+    trackEl.appendChild(el);
+  }
+}
+
+
+
 
 
 // ★ 遅延情報の取得＆画面反映
@@ -3141,9 +4209,49 @@ async function fetchAndUpdateDelay() {
 // ★ 次駅発車時刻表示を消す
 function clearNextDepartureDisplay() {
     const root = document.getElementById("screen-guidance");
+
+    // ★ 表示中駅名もリセット
+    state.runtime.departureDisplayStation = null;
+
     if (!root || !root._nextDepart) return;
+
     root._nextDepart.textContent = "";
     root._nextDepart.style.visibility = "hidden";
+}
+
+// ★ 停車すべき駅の190m以内に入ったら、その駅の発車時刻を表示する
+//   ・地下モード中は対象外
+//   ・種別上の停車駅、臨時停車、臨時通過を passStations で反映
+//   ・同じ駅でGPS更新のたびに再取得しない
+function maybeShowDepartureForNearbyStopStation(ns, isStop) {
+    if (!ns) return;
+
+    const rt = state.runtime;
+
+    // ★ 地下モード中はこの追加処理を行わない
+    if (rt.undergroundMode) return;
+
+    const stationName = ns.name;
+    const distance = ns.distance;
+
+    if (!stationName) return;
+    if (!Number.isFinite(distance)) return;
+
+    // ★ 190m以内のみ対象
+    if (distance > 190) return;
+
+    // ★ 実際に停車すべき駅だけ対象
+    //   isStop は !state.runtime.passStations.has(ns.name) の結果。
+    //   ここで臨時停車・臨時通過も反映される。
+    if (!isStop) return;
+
+    // ★ 一度190m外へ離れた駅は、GPS揺れで戻っても再表示しない
+    if (rt.departureLeftStation === stationName) return;
+
+    // ★ すでに同じ駅を表示中なら再取得しない
+    if (rt.departureDisplayStation === stationName) return;
+
+    fetchAndShowNextDeparture(stationName);
 }
 
 // ★ 起動判定モードを開始（地点リセット共通）
@@ -3164,6 +4272,8 @@ function startStartupLocationDetection() {
     rt.lastDepartStation = null;
     rt.lastDepartPrevDist = null;
     rt.lastStopDistance = null;
+    rt.departureDisplayStation = null;
+    rt.departureLeftStation = null;
 
     // 次駅発車時刻もいったんクリア
     clearNextDepartureDisplay();
@@ -3299,10 +4409,14 @@ function stopDelayWatch() {
 
 
 function onPos(pos) {
+    // ★ runtime のショートカットを先に取得
+    const rt = state.runtime;
+
     const { latitude, longitude } = pos.coords;
 
     const now = Date.now();
     const gpsTime = pos.timestamp;
+    const prevLastPos = rt.lastPosition;  // ★ 直前の位置を控えておく
     const ageMs = now - gpsTime;
 
     // ★ 追加保険：watchPosition 側でもチェックしているが、ここでも10秒以上前は無視
@@ -3314,7 +4428,6 @@ function onPos(pos) {
     // =========================================================
     // ★ 速度計算（外れ値連続→リセット ＋ GPS速度も参考）
     // =========================================================
-    const rt = state.runtime;
 
     // GPSが提供する速度（m/s）→ km/h（無いことも多い）
     const gpsSpeedMps = pos.coords.speed;
@@ -3322,10 +4435,9 @@ function onPos(pos) {
         typeof gpsSpeedMps === "number" &&
         Number.isFinite(gpsSpeedMps) &&
         gpsSpeedMps >= 0
-            ? Math.min(gpsSpeedMps * 3.6, 200) // 上限は安全側で丸め
+            ? Math.min(gpsSpeedMps * 3.6, 200) // 上限 200km/h で丸め
             : null;
 
-    // outlier カウンタが無い場合の保険
     if (typeof rt.speedOutlierStreak !== "number") {
         rt.speedOutlierStreak = 0;
     }
@@ -3446,6 +4558,39 @@ function onPos(pos) {
 
     rt.speedKmh = newSpeedKmh;
 
+    // ★ 追加: カーナビ用の進行方向ベクトルを更新
+    if (
+      prevLastPos &&
+      typeof prevLastPos.lat === "number" &&
+      typeof prevLastPos.lng === "number"
+    ) {
+      const moveDist = haversine(
+        prevLastPos.lat,
+        prevLastPos.lng,
+        latitude,
+        longitude
+      );
+
+      // 5m 以上動いているときだけ方向を更新（GPS のブレ対策）
+      if (moveDist >= 5) {
+        const headingRad = computeHeadingRad(
+          prevLastPos.lat,
+          prevLastPos.lng,
+          latitude,
+          longitude
+        );
+
+        if (headingRad != null) {
+          rt.headingRad = headingRad;
+          // 画面用の単位ベクトル（東を +x, 北を +y）
+          rt.navAxis = {
+            x: Math.sin(headingRad),
+            y: Math.cos(headingRad),
+          };
+        }
+      }
+    }
+
     // ★ 最新位置を保存
     rt.lastPosition = {
         lat: latitude,
@@ -3461,6 +4606,9 @@ function onPos(pos) {
 
     // ★ 駅間表示（地下モード中は updateSegmentDisplay 内で非表示）
     updateSegmentDisplay(ns, latitude, longitude);
+
+    // ★ 追加: カーナビ（右側 BAND2）のスポット表示
+    updateNavSpotsOnBand2(latitude, longitude);
 
     // ★ 下りの地下モード中に、練馬200m以内に入ったら自動で地上モードへ（池袋線本線）
     if (
@@ -3479,7 +4627,7 @@ function onPos(pos) {
     // ★ 駅案内ロジック
     maybeSpeak(ns);
 
-    // ★ 車両アイコン
+    // ★ 車両アイコン（停車駅通過中のみ非表示）
     let show = true;
     if (ns && rt.passStations.has(ns.name) && ns.distance <= 500) {
         show = false;
@@ -3491,6 +4639,7 @@ function onPos(pos) {
         state.config.cars
     );
 }
+
 
 
 function isNonPassenger(t) {
@@ -3606,6 +4755,158 @@ function applyMidTrainChange() {
     speakOnce("midchange_maku", "方向幕確認");
 }
 
+// ==== 次停車駅大型表示 ====
+// 「次は○○、(○番、)停車」の音声案内時だけ、BAND2に専用表示する
+
+function toCircledPlatformNumber(value) {
+    if (value == null) return "";
+
+    const normalized = String(value)
+        .trim()
+        .replace(/[０-９]/g, (ch) =>
+            String.fromCharCode(ch.charCodeAt(0) - 0xFEE0)
+        );
+
+    const n = parseInt(normalized, 10);
+    const map = {
+        1: "①",
+        2: "②",
+        3: "③",
+        4: "④",
+        5: "⑤",
+        6: "⑥",
+        7: "⑦",
+        8: "⑧",
+        9: "⑨",
+        10: "⑩",
+        11: "⑪",
+        12: "⑫",
+        13: "⑬",
+        14: "⑭",
+        15: "⑮",
+        16: "⑯",
+        17: "⑰",
+        18: "⑱",
+        19: "⑲",
+        20: "⑳",
+    };
+
+    return map[n] || normalized;
+}
+
+function clearNextStopDisplay() {
+    const root = document.getElementById("screen-guidance");
+    if (!root || !root._speechText) return;
+
+    const box = root._speechText;
+    box.textContent = "";
+    box.classList.remove("next-stop-display");
+    box.removeAttribute("aria-label");
+}
+
+function fitNextStopDisplayText() {
+    const root = document.getElementById("screen-guidance");
+    if (!root || !root._speechText) return;
+
+    const box = root._speechText;
+    if (!box.classList.contains("next-stop-display")) return;
+
+    // 初期値・最小値
+    let size = Math.min(
+        72,
+        Math.max(26, Math.floor(window.innerWidth * 0.075))
+    );
+    const minSize = 20;
+
+    box.style.setProperty("--next-stop-font-size", `${size}px`);
+
+    // レイアウト確定後に、幅・高さに収まるまで縮小
+    requestAnimationFrame(() => {
+        const maxWidth = box.clientWidth;
+        const maxHeight = box.clientHeight;
+
+        if (!maxWidth || !maxHeight) return;
+
+        while (
+            size > minSize &&
+            (
+                box.scrollWidth > maxWidth ||
+                box.scrollHeight > maxHeight
+            )
+        ) {
+            size -= 2;
+            box.style.setProperty("--next-stop-font-size", `${size}px`);
+        }
+    });
+}
+
+// ==== BAND2 表示試験用 ====
+// 試験が終わったら BAND2_TEST_DISPLAY を false にするか、
+// このブロックごと削除してください。
+const BAND2_TEST_DISPLAY = false;
+
+function showBand2TestDisplay() {
+    if (!BAND2_TEST_DISPLAY) return;
+
+    // 地下モード中は表示しない
+    if (state.runtime.undergroundMode) {
+        clearNextStopDisplay();
+        return;
+    }
+
+    // 表示試験用：長めの駅名＋番線
+    showNextStopDisplay("練馬高野台", "1");
+}
+
+
+function showNextStopDisplay(stationName, platform) {
+    const root = document.getElementById("screen-guidance");
+    if (!root || !root._speechText) return;
+
+    // ★ 地下モード中は表示しない。既存表示も消す。
+    if (state.runtime.undergroundMode) {
+        clearNextStopDisplay();
+        return;
+    }
+
+    const name = String(stationName || "").trim();
+    if (!name) {
+        clearNextStopDisplay();
+        return;
+    }
+
+    const platformText = toCircledPlatformNumber(platform);
+
+    const box = root._speechText;
+    box.textContent = "";
+    box.classList.add("next-stop-display");
+
+    const label = document.createElement("span");
+    label.className = "next-stop-label";
+    label.textContent = "次は";
+
+    const station = document.createElement("span");
+    station.className = "next-stop-station";
+    station.textContent = name;
+
+    box.append(label, station);
+
+    if (platformText) {
+        const plat = document.createElement("span");
+        plat.className = "next-stop-platform";
+        plat.textContent = platformText;
+        box.appendChild(plat);
+    }
+
+    box.setAttribute(
+        "aria-label",
+        platformText ? `次は ${name} ${platformText}` : `次は ${name}`
+    );
+
+    // ★ 長い駅名でもBAND2内に収まるよう自動縮小
+    fitNextStopDisplayText();
+}
+
 
 function maybeSpeak(ns) {
     if (!ns) return;
@@ -3657,6 +4958,9 @@ function maybeSpeak(ns) {
     const isExtraStop = !baseStop && isStop; // 本来通過→いま停車
     const isExtraPass = baseStop && !isStop; // 本来停車→いま通過
 
+    // ★ 停車すべき駅の190m以内では、その駅の発車時刻を表示
+    maybeShowDepartureForNearbyStopStation(ns, isStop);
+
     // ===== (A) 前駅発車後の「次は○○」案内 =====
     // 190m 以下の位置から 190m 超に抜けた瞬間のみ発報
     // ★ lastStopStation が未決定でもトリガーするように変更
@@ -3669,6 +4973,10 @@ function maybeSpeak(ns) {
 
     if (left190) {
         let nextName = state.runtime.lastStopStation;
+
+        // ★ この駅は190m圏外へ離れた扱いにする
+        //   以後、GPS揺れで190m以内に戻っても、この駅の発車時刻へ戻さない
+        state.runtime.departureLeftStation = ns.name;
 
         // ★ 200m 以内で次停車駅が決まっていなかった場合、
         //    190m を離れるタイミングで再度判定する
@@ -3733,6 +5041,10 @@ function maybeSpeak(ns) {
                 if (isPlatformChanged(nextName)) {
                     text += "、着発線変更";
                 }
+
+                // ★ BAND2に大型表示
+                //   表示は次の「次は〜停車」案内まで継続する
+                showNextStopDisplay(nextName, plat);
 
                 // ★ まず「次は〜」を案内（190m地点）
                 speakOnce("leave190_" + nextName, text);
@@ -3805,17 +5117,12 @@ function maybeSpeak(ns) {
         const stopWord = isExtraStop ? "臨時停車" : "停車";
 
         // 到着案内（速度に関係なく一度だけ出す）
-        if (
-            state.config.cars === 8 &&
-            (state.config.direction === "上り" ? ns.up8pos : ns.down8pos)
-        ) {
+        const eightCarStopPos = getEightCarStopPositionForStation(ns);
+
+        if (state.config.cars === 8 && eightCarStopPos) {
             speakOnce(
                 "arr200_" + key,
-                `${stopWord}、8両、${
-                    state.config.direction === "上り"
-                        ? ns.up8pos
-                        : ns.down8pos
-                }`,
+                `${stopWord}、8両、${eightCarStopPos}`,
             );
         } else if (state.config.cars === 10) {
             speakOnce("arr200_" + key, `${stopWord}、10両`);
@@ -4174,4 +5481,9 @@ function renderNonPassengerExtraStopsScreen() {
 window.addEventListener("load", async () => {
 	await loadData();
 	init();
+});
+
+
+window.addEventListener("resize", () => {
+    fitNextStopDisplayText();
 });

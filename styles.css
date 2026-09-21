@@ -62,31 +62,228 @@ input[type="text"], select, input[type="number"] {
   margin-top: 32px;
 }
 
-/* =========================
-   Guidance layout
-   band1: 両数＋種別縦書き
-   band2: お知らせ
-   band4: 列番・行先
-   band5: 時計＋メニュー
-   band6: 次駅発車時刻
-========================= */
 .screen.guidance.active {
   display: grid;
-}
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
 
-.guidance {
-  grid-template-rows: 2.2fr 1.6fr 0.9fr 1fr 1fr 0.9fr; /* 6 段 */
+  /* ★ 各BANDを中身の大きさで押し広げさせない */
+  grid-template-rows:
+    minmax(0, 3.7fr)
+    minmax(0, 1.5fr)
+    minmax(0, 0.5fr)
+    minmax(0, 1fr)
+    minmax(0, 0.5fr)
+    minmax(0, 1fr)
+    minmax(0, 0.3fr);
+
   height: 100vh;
   width: 100%;
   overflow: hidden;
 }
 
+/* 左カラムに band1〜7 を固定配置 */
+#screen-guidance .band1 { grid-column: 1 / 2; grid-row: 1 / 2; }
+#screen-guidance .band2 { grid-column: 1 / 2; grid-row: 2 / 3; }
+#screen-guidance .band3 { grid-column: 1 / 2; grid-row: 3 / 4; }
+#screen-guidance .band4 { grid-column: 1 / 2; grid-row: 4 / 5; }
+#screen-guidance .band5 { grid-column: 1 / 2; grid-row: 5 / 6; }
+#screen-guidance .band6 { grid-column: 1 / 2; grid-row: 6 / 7; }
+#screen-guidance .band7 { grid-column: 1 / 2; grid-row: 7 / 8; }
+
+/* 右側 1/4 の空きスペース（band1〜7 を縦に全部またぐ） */
+#screen-guidance .side-space {
+  grid-column: 2 / 3;
+  grid-row: 1 / 8;
+  border-left: 1px solid #333;
+  display: flex;
+  justify-content: center;    /* 横方向中央 → そのまま */
+  align-items: stretch;       /* ★ 縦方向いっぱいに広げる */
+}
+
+
+/* =========================
+   右側ナビゲーションエリア（現在位置）
+========================= */
+
+#screen-guidance .side-space {
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  padding-left: 0;  /* ★ 4px → 0 に */
+}
+
+
+/* ★ 3バンド構成にするため、縦方向のflexコンテナに */
+#screen-guidance .nav-track-wrapper {
+  position: relative;
+  width: 100%;      /* ★ 40% → 100% に */
+  max-width: 100%;  /* ★ 80px → 100% に */
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+#screen-guidance .nav-side-band {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;    /* ★ 追加：横方向のパディングをゼロに */
+  margin: 0;     /* ★ 念のためマージンもゼロ */
+}
+
+/* 一番上の駅名バンド：以前 3本分 → 2本分に圧縮 */
+#screen-guidance .nav-side-top {
+  /* 28px = 縞1つ分の高さ */
+  height: calc(28px * 2);        /* ★ 3 → 2（約2/3） */
+}
+
+/* 一番下の駅名バンド：以前 5本分 → およそ 2/3 に */
+#screen-guidance .nav-side-bottom {
+  /* 5本分 × 2/3 = 10/3 本分 ≒ 3.33本分 */
+  height: calc(28px * 10 / 3);   /* ★ 約 3.3 本分（元の2/3） */
+}
+
+/* 中央バンド：線路＋赤丸＋黄色い長方形を置くエリア */
+#screen-guidance .nav-side-middle {
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;    /* ★ 追加 */
+  margin: 0;     /* ★ 追加 */
+}
+
+/* 縦の線路（中央バンドいっぱいの高さ） */
+#screen-guidance .nav-track {
+  position: relative;
+  width: 18px;
+  height: 100%;
+
+  /* ★ 端の丸みをなくす */
+  border-radius: 0;
+
+  background: #222;
+  box-shadow: 0 0 0 1px #555, 0 0 10px rgba(0, 0, 0, 0.8);
+
+  background-image: repeating-linear-gradient(
+    180deg,
+    #eee 0px,
+    #eee 14px,
+    transparent 14px,
+    transparent 28px
+  );
+}
+
+
+/* 赤い丸（列車位置）は中央バンドの中央を基準に */
+#screen-guidance .nav-train {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 3px solid #ff4081;
+  box-shadow: 0 0 8px rgba(255, 64, 129, 0.8);
+  background: radial-gradient(circle at 30% 30%, #fff, #ff4081);
+  transition: top 0.25s 0.05s ease-out;
+}
+
+/* ★ 中央の黄色い「ただいま○○」表示（縦横とも2倍に拡大） */
+/* 中央の「ただいま○○」黄色ボックス */
+#screen-guidance .nav-current-station {
+  position: absolute;
+  z-index: 2;                   /* 線路より上・赤丸より下 */
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: #ffeb3b;
+  color: #000;
+
+  /* 余白は上下0 / 横だけ少し */
+  padding: 0 8px;
+  border-radius: 8px;
+
+  /* 縦書き */
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+
+  /* ★ ベースの文字サイズを少し大きめに */
+  font-size: clamp(16px, 3vh, 22px);
+
+  display: none;
+
+  /* ★ 縦横とも“今の”サイズの 3/4 くらいに（6行 × 幅2.8em 相当） */
+  height: calc(1em * 6);
+  min-width: 2.8em;
+
+  /* 中央寄せ & 1行固定 */
+  display: none;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+/* 表示するときに .is-visible を付ける前提 */
+#screen-guidance .nav-current-station.is-visible {
+  display: flex;
+}
+
+
+#screen-guidance .nav-seg-label {
+  /* ★ 文字サイズを大きめに（端末高さに応じて自動調整） */
+  font-size: clamp(16px, 2.8vh, 22px);
+
+  color: #fff;
+  text-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+
+  /* ★ 必ず1行で表示 */
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;  /* はみ出すときは「…」でカット */
+
+  text-align: center;
+}
+
+
+/* 位置指定は、上バンド/下バンド側でまとめて中央寄せ */
+#screen-guidance .nav-side-top .nav-seg-label,
+#screen-guidance .nav-side-bottom .nav-seg-label {
+  width: 100%;
+  text-align: center;
+}
+
+/* 互換用にクラス名だけ残しておく（位置指定は不要） */
+#screen-guidance .nav-seg-label-next { }
+#screen-guidance .nav-seg-label-prev { }
+
+
+
 .band {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 8px;
+  padding: 0 8px;
+
+  /* ★ 子要素の大きさでBAND自体を押し広げさせない */
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
 }
+
 
 /* =========================
    Band1（両数＋種別縦書き）
@@ -96,7 +293,7 @@ input[type="text"], select, input[type="number"] {
   flex-direction: row;   /* 必ず左右並び */
   align-items: stretch;
   justify-content: stretch;
-  padding: 4px 6px;
+  padding: 0 6px;        /* 上下0・左右6px に変更 */
 }
 
 /* 左 2/3：両数アイコン */
@@ -211,38 +408,119 @@ input[type="text"], select, input[type="number"] {
 }
 
 /* =========================
-   Band2（お知らせ）
+   Band2（次停車駅表示）
 ========================= */
 .band2 {
   background: #111;
   color: #fff;
-  padding: 8px;
-}
-.notes {
-  font-size: clamp(12px, 3.8vw, 18px);
-  line-height: 1.2;
-}
+  padding: 0;
+  margin: 0;
 
-/* GPS表示（GPS + 速度）を横並び */
-.gps-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-#gpsSpeed {
-  font-weight: 700;
+  /* ★ 中身を絶対配置するための基準 */
+  position: relative;
+
+  /* ★ BAND2自体はグリッド行の高さに固定 */
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: hidden;
 }
 
 /* =========================
-   Band3（列番・行先 + 駅間表示）
+   Band2：次停車駅大型表示
+========================= */
+
+/* ★ 長い駅名でグリッド幅・高さが押し広げられないようにする */
+#screen-guidance,
+#screen-guidance .band,
+#screen-guidance .band2 {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+
+/* 「次は ○○ ①」専用表示 */
+#speechText.next-stop-display {
+  /* ★ 通常のレイアウト計算から外し、BAND2の枠内に固定 */
+  position: absolute;
+  inset: 0;
+
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  min-width: 0;
+  min-height: 0;
+
+  /* ★ BAND2内の外側・内側余白は完全に削除 */
+  padding: 0;
+  margin: 0;
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  /* ★ これは「次は」「駅名」「番線」の間隔なので残す */
+  gap: clamp(4px, 1.4vw, 14px);
+
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: center;
+  line-height: 1;
+  font-weight: 900;
+  box-sizing: border-box;
+}
+
+/* 各要素も幅を押し広げない */
+#speechText.next-stop-display .next-stop-label,
+#speechText.next-stop-display .next-stop-station,
+#speechText.next-stop-display .next-stop-platform {
+  display: inline-block;
+  flex: 0 1 auto;
+
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+
+  /* ★ 各文字要素自体にも余白を持たせない */
+  padding: 0;
+  margin: 0;
+
+  white-space: nowrap;
+  overflow: hidden;
+  line-height: 1;
+}
+
+#speechText.next-stop-display .next-stop-label {
+  font-size: calc(var(--next-stop-font-size, 60px) * 0.65);
+}
+
+#speechText.next-stop-display .next-stop-station {
+  font-size: var(--next-stop-font-size, 60px);
+  letter-spacing: 0.02em;
+}
+
+#speechText.next-stop-display .next-stop-platform {
+  font-size: calc(var(--next-stop-font-size, 60px) * 1.02);
+}
+
+
+
+/* =========================
+   Band3（列番・行先のみ）
+   駅間表示用の右側欄はレイアウトから除外
 ========================= */
 .band3 {
   background: #111;
-  display: grid;
-  grid-template-columns: 1fr 1fr; /* 中央で半分 */
-  gap: 8px;
-  padding: 6px 8px;
+  display: flex;                /* 子要素を1つだけ中央に */
   align-items: center;
+  justify-content: center;      /* 左カラム内の中央に配置 */
+  padding: 0;                   /* ★ 余白を 0 に */
 }
 
 .band3-left,
@@ -252,8 +530,13 @@ input[type="text"], select, input[type="number"] {
   justify-content: center;
 }
 
+/* 右側の駅間表示欄はレイアウトから除外（要素自体は残す） */
+.band3-right {
+  display: none;
+}
+
 .band3-left .traininfo {
-  display: flex;   /* 横並び */
+  display: flex;   /* 列番と行先を横並び */
   gap: 6px;
 }
 
@@ -262,27 +545,28 @@ input[type="text"], select, input[type="number"] {
   padding: 4px 6px;
   font-size: clamp(14px, 4.3vw, 26px);
   font-weight: 700;
-  border: 1px solid #333;
+  border: none;                 /* ★ 四角い枠線を削除 */
+  text-align: center;
 }
 
-/* 駅間表示 */
+/* 駅間表示は右エリア用に使うので、ここでは完全に非表示 */
 #segmentInfo {
-  font-size: clamp(12px, 4.1vw, 24px);
-  font-weight: 700;
-  white-space: nowrap;
+  display: none;
 }
+
 
 /* =========================
    Band4（発車時刻）
 ========================= */
 .band4 {
   background: #000;
-  border-top: 1px solid #333;
+  border-top: none;      /* ★ 細い線を消す */
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 4px 8px;
+  padding: 0 8px;
 }
+
 
 .band4 #nextDepart {
   font-size: clamp(12px, 4.8vw, 36px);
@@ -305,6 +589,31 @@ input[type="text"], select, input[type="number"] {
 }
 .menu-btn {
   font-size: clamp(12px, 3.8vw, 22px);
+}
+
+/* =========================
+   Band6（時計・遅延・GPS）
+========================= */
+.band6 {
+  background: #000;
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  align-items: center;
+  justify-items: center;
+  padding: 0 6px;        /* 上下0・左右6px に変更 */
+}
+
+
+.gps-indicator {
+  font-size: clamp(12px, 3.8vw, 18px);
+  font-weight: 700;
+}
+
+/* =========================
+   Band7（空白エリア）
+========================= */
+.band7 {
+  background: #000;  /* 真っ黒な空白帯にしておく */
 }
 
 
@@ -378,4 +687,114 @@ input[type="text"], select, input[type="number"] {
 .small {
   font-size: 12px;
   color: #aaa;
+}
+
+/* =========================
+   カーナビ（右側 BAND2）のスポット
+========================= */
+
+/* nav-track がまだ position: relative でなければ付けておく */
+.nav-track {
+  position: relative;
+}
+
+.nav-spot {
+  position: absolute;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;               /* 線路より上, 赤丸(nav-train)よりは下 */
+  box-sizing: border-box;
+
+  background: #ffeb3b;
+  color: #000;
+  font-weight: 700;
+
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  line-height: 1;
+
+  padding: 0;               /* 余白 0 指定 */
+
+  /* ★ 縦横とも現状の 1.5 倍に拡大 */
+  width: calc(1.6em * 1.5);  /* 以前: 1.6em */
+  height: calc(5em * 1.5);   /* 以前: 5em   */
+
+  display: flex;
+  align-items: center;
+  justify-content: center;
+
+  /* ★ 文字を少し大きめに（縦幅に応じて可変） */
+  font-size: clamp(0.9rem, 2.2vh, 1.2rem);
+
+  white-space: nowrap;
+  overflow: hidden;
+
+  pointer-events: none;
+  border-radius: 4px;
+}
+
+/* 今は駅だけだが、種類ごとの拡張用フック */
+.nav-spot--station {
+  /* 必要ならここに影などを追加 */
+}
+
+/* =========================
+   設定画面：列車参照
+========================= */
+
+.setting-train-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.train-ref-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.train-ref-mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+}
+
+.train-ref-status {
+  min-height: 1.4em;
+}
+
+.train-ref-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.train-ref-item {
+  display: grid;
+  grid-template-columns: 4em 5em 6em 1fr;
+  gap: 6px;
+  align-items: center;
+  text-align: left;
+  width: 100%;
+  padding: 10px;
+}
+
+.train-ref-time,
+.train-ref-no,
+.train-ref-type,
+.train-ref-dest {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.train-ref-no {
+  font-weight: 800;
+}
+
+.train-ref-close {
+  margin-top: 8px;
+  width: 100%;
 }
