@@ -1,15 +1,3 @@
-// ==== Utility: Haversine distance (meters) ====
-function haversine(lat1, lon1, lat2, lon2) {
-	const R = 6371000;
-	const toRad = (x) => (x * Math.PI) / 180;
-	const dLat = toRad(lat2 - lat1);
-	const dLon = toRad(lon2 - lon1);
-	const a =
-		Math.sin(dLat / 2) ** 2 +
-		Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-	return 2 * R * Math.asin(Math.sqrt(a));
-}
-
 // 角度 → ラジアン
 function toRad(deg) {
   return (deg * Math.PI) / 180;
@@ -49,61 +37,192 @@ function computeHeadingRad(lat1, lng1, lat2, lng2) {
   return Math.atan2(y, x);
 }
 
-// ★ 追加: station.csv からカーナビ用スポットを読み込む
-//   想定ヘッダ: 種類,名称,緯度,経度,...
-// ★ 追加: station.csv からカーナビ用スポットを読み込む
-//   想定ヘッダ: 種類,名称,緯度,経度,...
-function parseNavSpotsCsv(csvText) {
-  if (!csvText) return [];
+// ==== stationdata.csv 読み込み・変換 ====
+// stationdata.csv から以下を同時に生成する。
+// ・state.datasets.stations     : 旧 stations.json と同じ形
+// ・state.datasets.stationIds   : 旧 stationID.json 相当の駅ID一覧
+// ・state.datasets.stationIdMap : 駅名 → 駅ID の高速検索用Map
+// ・state.datasets.navSpots     : 旧 station.csv 相当の右側ナビ用スポット
 
-  const lines = csvText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("#"));
+const STATIONDATA_META_COLUMNS = new Set([
+    "種類",
+    "名称",
+    "緯度",
+    "経度",
+    "isStopover",
+    "down8pos",
+    "up8pos",
+    "所属路線1",
+    "所属路線2",
+    "所属路線3",
+    "駅ID",
+]);
 
-  if (!lines.length) return [];
+function splitCsvLine(line) {
+    const cols = [];
+    let cur = "";
+    let inQuotes = false;
 
-  const header = lines[0].split(",");
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        const next = line[i + 1];
 
-  // 通常ケース: ヘッダが UTF-8 できちんと読めている場合
-  let idxKind = header.indexOf("種類");
-  let idxName = header.indexOf("名称");
-  let idxLat  = header.indexOf("緯度");
-  let idxLng  = header.indexOf("経度");
-
-  // ★ フォールバック:
-  //   Shift-JIS などでヘッダが文字化けしている場合にも最低限動くように
-  if (idxKind < 0 || idxName < 0 || idxLat < 0 || idxLng < 0) {
-    if (header.length >= 4) {
-      // 0: 種類, 1: 名称, 2: 緯度, 3: 経度 とみなす
-      idxKind = 0;
-      idxName = 1;
-      idxLat  = 2;
-      idxLng  = 3;
-    } else {
-      console.warn("station.csv: ヘッダ解析に失敗しました:", header);
-      return [];
+        if (ch === '"') {
+            if (inQuotes && next === '"') {
+                cur += '"';
+                i++;
+            } else {
+                inQuotes = !inQuotes;
+            }
+        } else if (ch === "," && !inQuotes) {
+            cols.push(cur);
+            cur = "";
+        } else {
+            cur += ch;
+        }
     }
-  }
 
-  const spots = [];
+    cols.push(cur);
+    return cols;
+}
 
-  for (let i = 1; i < lines.length; i++) {
-    const cols = lines[i].split(",");
-    if (!cols.length) continue;
+function parseCsvText(csvText) {
+    if (!csvText) return [];
 
-    const kind = idxKind >= 0 && idxKind < cols.length ? cols[idxKind].trim() : "";
-    const name = idxName >= 0 && idxName < cols.length ? cols[idxName].trim() : "";
-    const lat  = idxLat  >= 0 && idxLat  < cols.length ? parseFloat(cols[idxLat])  : NaN;
-    const lng  = idxLng  >= 0 && idxLng  < cols.length ? parseFloat(cols[idxLng])  : NaN;
+    const lines = String(csvText)
+        .replace(/^\uFEFF/, "")
+        .split(/\r?\n/)
+        .filter((line) => line.trim() && !line.trim().startsWith("#"));
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    if (!lines.length) return [];
 
-    spots.push({ kind, name, lat, lng });
-  }
+    const header = splitCsvLine(lines[0]).map((h) => h.trim());
+    const rows = [];
 
-  // console.log("navSpots loaded:", spots.length, spots[0]);
-  return spots;
+    for (let i = 1; i < lines.length; i++) {
+        const cols = splitCsvLine(lines[i]);
+        const row = {};
+
+        header.forEach((h, idx) => {
+            row[h] = cols[idx] != null ? String(cols[idx]).trim() : "";
+        });
+
+        rows.push(row);
+    }
+
+    return rows;
+}
+
+function parseBoolCell(value) {
+    const s = String(value ?? "").trim();
+    if (!s) return false;
+
+    return (
+        s === "1" ||
+        s === "true" ||
+        s === "TRUE" ||
+        s === "True" ||
+        s === "○" ||
+        s === "◯" ||
+        s === "〇"
+    );
+}
+
+function parseNullableText(value) {
+    const s = String(value ?? "").trim();
+    if (!s || s.toLowerCase() === "null") return null;
+    return s;
+}
+
+function parseStationDataCsv(csvText) {
+    const rows = parseCsvText(csvText);
+
+    const stations = {};
+    const navSpots = [];
+    const stationIds = {};
+    const stationIdMap = {};
+
+    for (const row of rows) {
+        const kind = row["種類"] || "";
+        const name = row["名称"] || "";
+        if (!name) continue;
+
+        const lat = parseFloat(row["緯度"]);
+        const lng = parseFloat(row["経度"]);
+        const hasLatLng = Number.isFinite(lat) && Number.isFinite(lng);
+
+        // 旧 station.csv 相当：右側ナビ用スポット
+        // 緯度・経度がある行だけ使用する。
+        if (hasLatLng) {
+            navSpots.push({ kind, name, lat, lng });
+        }
+
+        // 旧 stationID.json 相当：駅ID
+        // 所属路線1〜3に同じ駅IDを登録する。
+        const stationId = parseNullableText(row["駅ID"]);
+        if (stationId) {
+            stationIdMap[name] = stationId;
+
+            [row["所属路線1"], row["所属路線2"], row["所属路線3"]]
+                .map((v) => String(v || "").trim())
+                .filter(Boolean)
+                .forEach((lineName) => {
+                    if (!stationIds[lineName]) stationIds[lineName] = [];
+
+                    const exists = stationIds[lineName].some(
+                        (s) => s.stationName === name && s.stationId === stationId,
+                    );
+
+                    if (!exists) {
+                        stationIds[lineName].push({
+                            stationId,
+                            stationName: name,
+                        });
+                    }
+                });
+        }
+
+        // 旧 stations.json 相当：駅座標・停留場・8両位置・停車パターン
+        // 緯度・経度がない行は、駅ID用データとして扱い、stations には入れない。
+        if (!hasLatLng) continue;
+
+        const stopPatterns = {};
+
+        for (const [key, value] of Object.entries(row)) {
+            if (STATIONDATA_META_COLUMNS.has(key)) continue;
+            if (!key) continue;
+
+            stopPatterns[key] = parseBoolCell(value);
+        }
+
+        stations[name] = {
+            lat,
+            lng,
+            isStopover: parseBoolCell(row["isStopover"]),
+            down8pos: parseNullableText(row["down8pos"]),
+            up8pos: parseNullableText(row["up8pos"]),
+            stopPatterns,
+        };
+    }
+
+    return {
+        stations,
+        stationIds,
+        stationIdMap,
+        navSpots,
+    };
+}
+
+async function fetchCsvText(path) {
+    const res = await fetch(path);
+    const buffer = await res.arrayBuffer();
+
+    // Excelで保存した Shift-JIS / CP932 CSV と、UTF-8 CSV の両方に対応する。
+    try {
+        return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    } catch (e) {
+        return new TextDecoder("shift_jis").decode(buffer);
+    }
 }
 
 
@@ -118,6 +237,7 @@ const state = {
       carIcons: {},
       platforms: null,          // ★ 発着番線データ
       stationIds: null,         // ★ 駅IDマスタ
+      stationIdMap: {},         // ★ 駅名 → 駅ID
       nonPassengerTypes: null,  // ★ 回送/臨時の細分類
       navSpots: [],             // ★ 追加: カーナビ用スポット一覧（station.csv）
     },
@@ -136,6 +256,11 @@ const state = {
             trainNo: "",
             changeStation: "",   // ★ 追加：変更となる駅
         },
+
+        // 音声方式
+        // "recorded" ＝ 録音音声（MP3優先・不足時は合成音声）
+        // "synthetic" ＝ 合成音声のみ
+        voiceMode: "recorded",
 
         voiceVolume: 1.0,
         dayType: "平日",
@@ -201,53 +326,1867 @@ const state = {
 
 // ==== 各種 JSON / CSV ロード ====
 async function loadData() {
-  const [
-    stations,
-    types,
-    dests,
-    ttable,
-    carIcons,
-    platforms,
-    stationIds,
-    nonPassengerTypes,
-    navSpotsCsvText,          // ★ 追加
-  ] = await Promise.all([
-    fetch("./data/stations.json").then((r) => r.json()),
-    fetch("./data/types.json").then((r) => r.json()),
-    fetch("./data/destinations.json").then((r) => r.json()),
-    fetch("./data/train_number_table.json").then((r) => r.json()),
-    fetch("./data/car_icons.json").then((r) => r.json()),
-    fetch("./data/platform.json").then((r) => r.json()),
-    fetch("./data/stationID.json").then((r) => r.json()),
-    fetch("./data/nonpassenger_types.json").then((r) => r.json()),
-    fetch("./data/station.csv").then((r) => r.text()),  // ★ 追加
-  ]);
+    const [
+        stationDataCsvText,
+        types,
+        dests,
+        ttable,
+        carIcons,
+        platforms,
+        nonPassengerTypes,
+    ] = await Promise.all([
+        fetchCsvText("./data/stationdata.csv"),
+        fetch("./data/types.json").then((r) => r.json()),
+        fetch("./data/destinations.json").then((r) => r.json()),
+        fetch("./data/train_number_table.json").then((r) => r.json()),
+        fetch("./data/car_icons.json").then((r) => r.json()),
+        fetch("./data/platform.json").then((r) => r.json()),
+        fetch("./data/nonpassenger_types.json").then((r) => r.json()),
+    ]);
 
-  state.datasets.stations          = stations;
-  state.datasets.types             = types;
-  state.datasets.dests             = dests;
-  state.datasets.trainTable        = ttable;
-  state.datasets.carIcons          = carIcons;
-  state.datasets.platforms         = platforms;
-  state.datasets.stationIds        = stationIds;
-  state.datasets.nonPassengerTypes = nonPassengerTypes;
+    const stationData = parseStationDataCsv(stationDataCsvText);
 
-  // ★ 追加: CSV をパースして navSpots に格納
-  state.datasets.navSpots = parseNavSpotsCsv(navSpotsCsvText);
+    // ★ stationdata.csv から生成
+    state.datasets.stations     = stationData.stations;
+    state.datasets.stationIds   = stationData.stationIds;
+    state.datasets.stationIdMap = stationData.stationIdMap;
+    state.datasets.navSpots     = stationData.navSpots;
+
+    // ★ 従来どおり JSON から読み込むデータ
+    state.datasets.types             = types;
+    state.datasets.dests             = dests;
+    state.datasets.trainTable        = ttable;
+    state.datasets.carIcons          = carIcons;
+    state.datasets.platforms         = platforms;
+    state.datasets.nonPassengerTypes = nonPassengerTypes;
 }
 
 
 // ==== Speech ====
+
+// 録音音声の保存場所
+const VOICE_BASE_PATH = "./data/voice/";
+
+// 読点を含んでいても、1つの音声ファイルとして扱う固定文節
+const VOICE_ATOMIC_PHRASES = new Set([
+    "搭載かばん、確認",
+    "運転停車、ドア扱い注意",
+    "整列、確認",
+    "ホームドア「S」確認",
+    "ホームドア、S、確認",
+    "案内を開始します。",
+    "これは音量テストです。",
+]);
+
+// app.js内の文言と、実際の音声ファイル名が異なる場合の候補
+const VOICE_FILE_ALIASES = {
+    "ホームドア「S」確認": [
+        "ホームドア「S」確認",
+        "ホームドア、S、確認",
+    ],
+
+    // 添付ファイル名が「…」で終わっている場合にも対応
+    "運転停車、ドア扱い注意": [
+        "運転停車、ドア扱い注意",
+        "運転停車、ドア扱い…",
+    ],
+};
+
+
+
+// 見つからなかった文節をコンソールへ繰り返し表示しないための記録
+const missingVoiceWarningCache = new Set();
+
+// 文節切替前に先読みしたMP3のリソースヒントを、有限個だけ保持する。
+// 録音音声の再生には引き続きHTMLAudioElementを1個だけ使用する。
+const VOICE_PRELOAD_CACHE_LIMIT = 12;
+const voicePreloadLinks = new Map();
+
+// ==== 録音音声の永続キャッシュ状態 ====
+//
+// Service Worker は data/voice 配下だけを管理する。
+// 列車情報API・GPS・通常データの通信には介入しない。
+const VOICE_CACHE_SYNC_MESSAGE = "VOICE_CACHE_SYNC";
+const VOICE_CACHE_STATUS_MESSAGE = "VOICE_CACHE_STATUS";
+const VOICE_CACHE_VERSION_QUERY = "voiceVersion";
+// Service Worker 自体の起動待機と、全MP3の保存待機は性質が異なる。
+// 後者は低速回線でも全件保存を待つため、より長い有限時間を使う。
+const VOICE_SERVICE_WORKER_READY_TIMEOUT_MS = 30000;
+const VOICE_CACHE_PREPARE_TIMEOUT_MS = 5 * 60 * 1000;
+
+let voiceCacheState = {
+    phase: "checking",
+    version: "",
+    completed: 0,
+    total: 0,
+    error: "",
+};
+
+let voiceCacheInitializationPromise = null;
+
+
+function isVoiceCacheReady() {
+    return (
+        voiceCacheState.phase === "ready" &&
+        !!voiceCacheState.version
+    );
+}
+
+
+function getVoiceCacheStatusText() {
+    const completed = Number(voiceCacheState.completed) || 0;
+    const total = Number(voiceCacheState.total) || 0;
+
+    if (voiceCacheState.phase === "ready") {
+        return total > 0
+            ? `録音音声 準備完了（${total} / ${total}）`
+            : "録音音声 準備完了";
+    }
+
+    if (voiceCacheState.phase === "downloading") {
+        return total > 0
+            ? `録音音声を準備中… ${completed} / ${total}`
+            : "録音音声を準備中…";
+    }
+
+    if (voiceCacheState.phase === "failed") {
+        return "録音音声の準備に失敗しました。通信状態を確認して再試行してください。";
+    }
+
+    if (voiceCacheState.phase === "unsupported") {
+        return "この端末では録音音声の事前準備を利用できません。";
+    }
+
+    return "録音音声を確認しています…";
+}
+
+
+function updateVoiceCacheStartControls() {
+    const root = document.getElementById("screen-start");
+    if (!root) return;
+
+    const ready = isVoiceCacheReady();
+    const isPreparing =
+        voiceCacheState.phase === "checking" ||
+        voiceCacheState.phase === "downloading";
+
+    if (root._btnBegin) {
+        root._btnBegin.disabled = !ready;
+        root._btnBegin.classList.toggle("voice-cache-waiting", isPreparing);
+    }
+
+    if (root._btnUnderground) {
+        root._btnUnderground.disabled = !ready;
+        root._btnUnderground.classList.toggle("voice-cache-waiting", isPreparing);
+    }
+
+    if (root._voiceCacheStatus) {
+        root._voiceCacheStatus.textContent = getVoiceCacheStatusText();
+        root._voiceCacheStatus.className =
+            `voice-cache-status voice-cache-${voiceCacheState.phase}`;
+    }
+
+    if (root._btnVoiceCacheRetry) {
+        root._btnVoiceCacheRetry.style.display =
+            voiceCacheState.phase === "failed"
+                ? "block"
+                : "none";
+    }
+}
+
+
+function setVoiceCacheState(nextState) {
+    voiceCacheState = {
+        ...voiceCacheState,
+        ...nextState,
+    };
+
+    updateVoiceCacheStartControls();
+}
+
+
+function applyVoiceCacheStatus(status) {
+    if (
+        !status ||
+        status.type !== VOICE_CACHE_STATUS_MESSAGE
+    ) {
+        return;
+    }
+
+    setVoiceCacheState({
+        phase: status.phase || "checking",
+        version: String(status.version || ""),
+        completed: Number(status.completed) || 0,
+        total: Number(status.total) || 0,
+        error: String(status.error || ""),
+    });
+}
+
+
+function requestVoiceCacheSynchronization(worker) {
+    if (
+        !worker ||
+        typeof MessageChannel === "undefined"
+    ) {
+        return Promise.reject(
+            new Error("音声キャッシュ通信用のService Workerが利用できません。"),
+        );
+    }
+
+    return new Promise((resolve, reject) => {
+        const channel = new MessageChannel();
+
+        const finish = (callback, value) => {
+            clearTimeout(timer);
+            channel.port1.onmessage = null;
+
+            if (typeof channel.port1.close === "function") {
+                channel.port1.close();
+            }
+
+            callback(value);
+        };
+
+        const timer = setTimeout(() => {
+            finish(
+                reject,
+                new Error("録音音声の準備がタイムアウトしました。"),
+            );
+        }, VOICE_CACHE_PREPARE_TIMEOUT_MS);
+
+        channel.port1.onmessage = (event) => {
+            const status = event.data;
+
+            applyVoiceCacheStatus(status);
+
+            if (!status || status.type !== VOICE_CACHE_STATUS_MESSAGE) {
+                return;
+            }
+
+            if (status.phase === "ready") {
+                finish(resolve, status);
+                return;
+            }
+
+            if (status.phase === "failed") {
+                finish(
+                    reject,
+                    new Error(
+                        status.error ||
+                        "録音音声の準備に失敗しました。",
+                    ),
+                );
+            }
+        };
+
+        try {
+            worker.postMessage(
+                { type: VOICE_CACHE_SYNC_MESSAGE },
+                [channel.port2],
+            );
+        } catch (error) {
+            finish(reject, error);
+        }
+    });
+}
+
+
+async function requestVoiceStoragePersistence() {
+    if (
+        !navigator.storage ||
+        typeof navigator.storage.persist !== "function"
+    ) {
+        return;
+    }
+
+    try {
+        await navigator.storage.persist();
+    } catch (error) {
+        // 保存領域の永続化はベストエフォート。音声キャッシュの
+        // 完全性確認・再取得の仕組みは、この結果に依存しない。
+        console.info(
+            "[VOICE CACHE] 永続ストレージ要求を完了できませんでした。",
+            error,
+        );
+    }
+}
+
+
+function waitForVoiceServiceWorkerReady() {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(
+                new Error("Service Worker の準備がタイムアウトしました。"),
+            );
+        }, VOICE_SERVICE_WORKER_READY_TIMEOUT_MS);
+
+        navigator.serviceWorker.ready.then(
+            (registration) => {
+                clearTimeout(timer);
+                resolve(registration);
+            },
+            (error) => {
+                clearTimeout(timer);
+                reject(error);
+            },
+        );
+    });
+}
+
+
+function waitForVoiceServiceWorkerController() {
+    if (navigator.serviceWorker.controller) {
+        return Promise.resolve(navigator.serviceWorker.controller);
+    }
+
+    if (typeof navigator.serviceWorker.addEventListener !== "function") {
+        return Promise.reject(
+            new Error("Service Worker の制御状態を確認できません。"),
+        );
+    }
+
+    return new Promise((resolve, reject) => {
+        const finish = (callback, value) => {
+            clearTimeout(timer);
+            navigator.serviceWorker.removeEventListener(
+                "controllerchange",
+                onControllerChange,
+            );
+            callback(value);
+        };
+
+        const onControllerChange = () => {
+            const controller = navigator.serviceWorker.controller;
+
+            if (controller) {
+                finish(resolve, controller);
+            }
+        };
+
+        const timer = setTimeout(() => {
+            finish(
+                reject,
+                new Error("Service Worker がこの画面を制御できませんでした。"),
+            );
+        }, VOICE_SERVICE_WORKER_READY_TIMEOUT_MS);
+
+        navigator.serviceWorker.addEventListener(
+            "controllerchange",
+            onControllerChange,
+        );
+        onControllerChange();
+    });
+}
+
+
+async function initializeVoiceCache() {
+    if (voiceCacheInitializationPromise) {
+        return voiceCacheInitializationPromise;
+    }
+
+    voiceCacheInitializationPromise = (async () => {
+        setVoiceCacheState({
+            phase: "checking",
+            version: "",
+            completed: 0,
+            total: 0,
+            error: "",
+        });
+
+        if (
+            !window.isSecureContext ||
+            !("serviceWorker" in navigator)
+        ) {
+            setVoiceCacheState({
+                phase: "unsupported",
+                error: "Service Worker を利用できません。",
+            });
+            return false;
+        }
+
+        try {
+            await navigator.serviceWorker.register(
+                "./sw.js",
+                {
+                    scope: "./",
+                    updateViaCache: "none",
+                },
+            );
+
+            await waitForVoiceServiceWorkerReady();
+
+            // 音声をキャッシュから返せるService Workerが、この画面を
+            // 実際に制御していることを確認してから開始を許可する。
+            const worker =
+                await waitForVoiceServiceWorkerController();
+
+            const status =
+                await requestVoiceCacheSynchronization(worker);
+
+            await requestVoiceStoragePersistence();
+
+            return status.phase === "ready";
+        } catch (error) {
+            console.error(
+                "[VOICE CACHE] 録音音声の準備に失敗しました。",
+                error,
+            );
+
+            setVoiceCacheState({
+                phase: "failed",
+                error: error && error.message
+                    ? error.message
+                    : "録音音声の準備に失敗しました。",
+            });
+
+            return false;
+        } finally {
+            voiceCacheInitializationPromise = null;
+        }
+    })();
+
+    return voiceCacheInitializationPromise;
+}
+
+// 複数の案内が重ならないよう、順番に再生するキュー
+let voicePlaybackQueue = Promise.resolve();
+
+// バックグラウンド移行前の古い音声キューを無効化する世代番号。
+// Promise自体はキャンセルできないため、再生直前・文節間で世代を確認する。
+let voicePlaybackGeneration = 0;
+
+// ==== iPad向け 録音音声 HTMLAudioElement 再生システム ====
+
+// 録音音声はWeb Audio APIを使わず、同じHTMLAudioElementを使い続ける。
+// iPadOS / Safariでバックグラウンド復帰後にAudioContextが無音になる問題を避ける。
+let recordedVoiceAudio = null;
+
+// iPadOSの自動再生制限などで、利用者の再操作が必要になった状態。
+let voiceRearmRequired = false;
+
+// 現在再生中の録音音声Promiseを即時終了させるための関数。
+let activeRecordedVoiceFinish = null;
+
+// バックグラウンド／Audio Session割り込み中かどうか。
+let voiceLifecycleSuspended = false;
+
+// 復帰時の自動再許可は有限回だけ試し、失敗時は従来ボタンへ退避する。
+const VOICE_AUTO_REARM_DELAYS_MS = [250, 1200];
+const VOICE_REARM_PLAY_TIMEOUT_MS = 5000;
+let voiceAutoRearmTimer = null;
+let voiceAutoRearmSequence = 0;
+let voiceAutoRearmInFlight = false;
+
+// navigator.audioSession の statechange を重複登録しないためのフラグ。
+let voiceAudioSessionListenerAttached = false;
+
+
+/**
+ * iPad / SafariのAudio Sessionを音声案内向けに設定する。
+ * 非対応ブラウザでは何もしない。
+ */
+function configureVoiceAudioSession() {
+    if (!("audioSession" in navigator)) {
+        return;
+    }
+
+    const audioSession =
+        navigator.audioSession;
+
+    try {
+        audioSession.type = "transient-solo";
+
+    } catch (error) {
+        console.warn(
+            "[VOICE] transient-solo設定失敗:",
+            error,
+        );
+
+        try {
+            audioSession.type = "playback";
+        } catch (e) {
+            // 非対応なら無視
+        }
+    }
+
+    if (
+        !voiceAudioSessionListenerAttached &&
+        typeof audioSession.addEventListener === "function"
+    ) {
+        audioSession.addEventListener(
+            "statechange",
+            handleVoiceAudioSessionStateChange,
+        );
+
+        voiceAudioSessionListenerAttached = true;
+    }
+}
+
+
+/**
+ * 録音音声用のAudio要素を1個だけ生成して使い回す。
+ */
+function getRecordedVoiceAudio() {
+    if (recordedVoiceAudio) {
+        return recordedVoiceAudio;
+    }
+
+    configureVoiceAudioSession();
+
+    const audio =
+        document.createElement("audio");
+
+    audio.preload = "auto";
+    audio.playsInline = true;
+    audio.autoplay = false;
+    audio.controls = false;
+
+    audio.setAttribute("playsinline", "");
+    audio.setAttribute("webkit-playsinline", "");
+
+    audio.style.display = "none";
+
+    document.body.appendChild(audio);
+
+    recordedVoiceAudio = audio;
+
+    return recordedVoiceAudio;
+}
+
+
+/**
+ * 現在再生中の録音音声を停止し、待機中のPromiseも即時終了させる。
+ * resetSource=true の場合は、iPadOSが保持している古いデコーダ状態も破棄する。
+ */
+function stopRecordedVoicePlayback(
+    status = "failed",
+    resetSource = false,
+) {
+    if (recordedVoiceAudio) {
+        try {
+            recordedVoiceAudio.pause();
+        } catch (error) {
+            // 無視
+        }
+    }
+
+    if (activeRecordedVoiceFinish) {
+        const finish = activeRecordedVoiceFinish;
+        activeRecordedVoiceFinish = null;
+        finish(status);
+    }
+
+    if (
+        resetSource &&
+        recordedVoiceAudio
+    ) {
+        try {
+            recordedVoiceAudio.removeAttribute(
+                "src",
+            );
+            recordedVoiceAudio.load();
+        } catch (error) {
+            console.warn(
+                "[VOICE] 音声ソースのリセットに失敗:",
+                error,
+            );
+        }
+    }
+}
+
+
+/**
+ * 既存のPromiseチェーンを切り離し、復帰前の古い案内を再生させない。
+ */
+function invalidateVoicePlaybackQueue() {
+    voicePlaybackGeneration += 1;
+    voicePlaybackQueue = Promise.resolve();
+}
+
+
+/**
+ * 予約済みの自動再開処理を無効化する。
+ */
+function clearAutomaticVoiceRearmSchedule() {
+    voiceAutoRearmSequence += 1;
+
+    if (voiceAutoRearmTimer) {
+        clearTimeout(voiceAutoRearmTimer);
+        voiceAutoRearmTimer = null;
+    }
+}
+
+
+/**
+ * 「音声再開」ボタンを削除する。
+ */
+function hideVoiceRearmButton() {
+    const button =
+        document.getElementById(
+            "voice-rearm-button",
+        );
+
+    if (button) {
+        button.remove();
+    }
+}
+
+
+/**
+ * iPadでバックグラウンド復帰後に音声を再許可するためのボタンを表示する。
+ */
+function showVoiceRearmButton() {
+    if (
+        document.getElementById(
+            "voice-rearm-button",
+        )
+    ) {
+        return;
+    }
+
+    const button =
+        document.createElement("button");
+
+    button.id =
+        "voice-rearm-button";
+
+    button.textContent =
+        "音声再開";
+
+    button.className =
+        "btn warn";
+
+    button.style.position = "fixed";
+    button.style.left = "50%";
+    button.style.bottom = "24px";
+    button.style.transform =
+        "translateX(-50%)";
+    button.style.zIndex = "99999";
+    button.style.fontSize = "20px";
+    button.style.padding = "16px 32px";
+
+    button.onclick = async () => {
+        const success =
+            await rearmVoiceFromUserGesture();
+
+        if (success) {
+            button.remove();
+        }
+    };
+
+    document.body.appendChild(
+        button,
+    );
+}
+
+
+/**
+ * iPadの音声再生を再許可する。
+ * 通常はユーザー操作の直下で呼ぶが、復帰時は automatic=true で
+ * 同じpersistent HTMLAudioElementの自動再開も有限回だけ試す。
+ * 成功時は確認用に「案内を開始します。」を再生する。
+ */
+async function rearmVoiceFromUserGesture(
+    options = {},
+) {
+    const automatic =
+        options.automatic === true;
+
+    if (!automatic) {
+        clearAutomaticVoiceRearmSchedule();
+    }
+
+    console.log(
+        automatic
+            ? "[VOICE AUTO REARM]"
+            : "[VOICE REARM]",
+        state.config.voiceMode,
+    );
+
+    configureVoiceAudioSession();
+
+    // ======================================
+    // 録音音声
+    // ======================================
+    if (
+        state.config.voiceMode === "recorded"
+    ) {
+        const audio =
+            getRecordedVoiceAudio();
+
+        const candidates =
+            getVoiceFileNameCandidates(
+                "案内を開始します。",
+            );
+
+        const firstFileName =
+            candidates[0] ||
+            "案内を開始します。";
+
+        try {
+            stopRecordedVoicePlayback(
+                "cancelled",
+                true,
+            );
+
+            audio.src =
+                getVoiceFileUrl(
+                    firstFileName,
+                );
+
+            audio.currentTime = 0;
+            audio.volume =
+                clampVoiceVolume(
+                    state.config.voiceVolume,
+                );
+
+            audio.load();
+
+            // ★ このplay()はユーザーのタップ処理内で実行される
+            let playTimeout = null;
+
+            try {
+                await Promise.race([
+                    Promise.resolve(
+                        audio.play(),
+                    ),
+                    new Promise((_, reject) => {
+                        playTimeout = setTimeout(
+                            () => {
+                                const timeoutError =
+                                    new Error(
+                                        "音声再開がタイムアウトしました。",
+                                    );
+
+                                timeoutError.name =
+                                    "TimeoutError";
+                                reject(timeoutError);
+                            },
+                            VOICE_REARM_PLAY_TIMEOUT_MS,
+                        );
+                    }),
+                ]);
+            } finally {
+                if (playTimeout) {
+                    clearTimeout(playTimeout);
+                }
+            }
+
+            voiceRearmRequired = false;
+            hideVoiceRearmButton();
+
+            console.log(
+                automatic
+                    ? "[VOICE AUTO REARM] recorded OK"
+                    : "[VOICE REARM] recorded OK",
+            );
+
+            return true;
+
+        } catch (error) {
+            console.warn(
+                automatic
+                    ? "[VOICE AUTO REARM] recorded failed:"
+                    : "[VOICE REARM] recorded failed:",
+                error,
+            );
+
+            voiceRearmRequired = true;
+
+            // 遅れて開始した古いplay()が後から鳴り出さないよう停止する。
+            stopRecordedVoicePlayback(
+                "cancelled",
+                true,
+            );
+
+            if (!automatic) {
+                showVoiceRearmButton();
+            }
+
+            return false;
+        }
+    }
+
+    // ======================================
+    // 合成音声
+    // ======================================
+    if (
+        state.config.voiceMode === "synthetic"
+    ) {
+        if (!window.speechSynthesis) {
+            return false;
+        }
+
+        try {
+            const synth =
+                window.speechSynthesis;
+
+            synth.cancel();
+            synth.resume();
+
+            const utter =
+                new SpeechSynthesisUtterance(
+                    "案内を開始します。",
+                );
+
+            utter.lang = "ja-JP";
+            utter.volume =
+                clampVoiceVolume(
+                    state.config.voiceVolume,
+                );
+
+            synth.speak(utter);
+
+            voiceRearmRequired = false;
+            hideVoiceRearmButton();
+
+            console.log(
+                automatic
+                    ? "[VOICE AUTO REARM] synthetic requested"
+                    : "[VOICE REARM] synthetic requested",
+            );
+
+            return true;
+
+        } catch (error) {
+            console.warn(
+                automatic
+                    ? "[VOICE AUTO REARM] synthetic failed:"
+                    : "[VOICE REARM] synthetic failed:",
+                error,
+            );
+
+            voiceRearmRequired = true;
+
+            if (!automatic) {
+                showVoiceRearmButton();
+            }
+
+            return false;
+        }
+    }
+
+    return false;
+}
+
+
+/**
+ * バックグラウンド移行・Audio Session割り込み時に、
+ * 再生中音声と古いキューを破棄して復帰準備へ入る。
+ */
+function suspendVoiceForLifecycle(
+    reason,
+) {
+    if (voiceLifecycleSuspended) {
+        return;
+    }
+
+    const guidanceStarted =
+        state.runtime.started;
+
+    console.log(
+        "[VOICE] suspended",
+        reason,
+    );
+
+    voiceLifecycleSuspended = true;
+    clearAutomaticVoiceRearmSchedule();
+    invalidateVoicePlaybackQueue();
+
+    // 古いmedia decoder状態も捨てるが、ユーザー操作で許可済みの
+    // HTMLAudioElement自体は維持する。
+    stopRecordedVoicePlayback(
+        "cancelled",
+        true,
+    );
+
+    if (window.speechSynthesis) {
+        try {
+            window.speechSynthesis.cancel();
+        } catch (error) {
+            // 無視
+        }
+    }
+
+    voiceRearmRequired =
+        guidanceStarted;
+    hideVoiceRearmButton();
+}
+
+
+/**
+ * 復帰時の自動再開を1回実行し、必要なら有限回だけ再試行する。
+ */
+async function runAutomaticVoiceRearmAttempt(
+    sequence,
+    attemptIndex,
+    reason,
+) {
+    voiceAutoRearmTimer = null;
+
+    if (
+        sequence !== voiceAutoRearmSequence ||
+        document.visibilityState !== "visible" ||
+        !state.runtime.started ||
+        state.runtime.voiceMuted ||
+        !voiceRearmRequired
+    ) {
+        return;
+    }
+
+    if (voiceAutoRearmInFlight) {
+        voiceAutoRearmTimer = setTimeout(
+            () => {
+                void runAutomaticVoiceRearmAttempt(
+                    sequence,
+                    attemptIndex,
+                    reason,
+                );
+            },
+            VOICE_AUTO_REARM_DELAYS_MS[0],
+        );
+
+        return;
+    }
+
+    const audioSession =
+        "audioSession" in navigator
+            ? navigator.audioSession
+            : null;
+
+    // OS側の割り込み解除前にplay()を連打しない。
+    if (
+        audioSession &&
+        audioSession.state === "interrupted"
+    ) {
+        const nextIndex =
+            attemptIndex + 1;
+
+        if (
+            nextIndex <
+            VOICE_AUTO_REARM_DELAYS_MS.length
+        ) {
+            voiceAutoRearmTimer = setTimeout(
+                () => {
+                    void runAutomaticVoiceRearmAttempt(
+                        sequence,
+                        nextIndex,
+                        reason,
+                    );
+                },
+                VOICE_AUTO_REARM_DELAYS_MS[nextIndex],
+            );
+        } else {
+            showVoiceRearmButton();
+        }
+
+        return;
+    }
+
+    voiceAutoRearmInFlight = true;
+
+    let success = false;
+
+    try {
+        success =
+            await rearmVoiceFromUserGesture({
+                automatic: true,
+            });
+    } finally {
+        voiceAutoRearmInFlight = false;
+    }
+
+    if (
+        sequence !== voiceAutoRearmSequence ||
+        document.visibilityState !== "visible" ||
+        !state.runtime.started
+    ) {
+        return;
+    }
+
+    if (success) {
+        voiceLifecycleSuspended = false;
+
+        console.log(
+            "[VOICE] automatic resume complete",
+            reason,
+            attemptIndex + 1,
+        );
+
+        return;
+    }
+
+    const nextIndex =
+        attemptIndex + 1;
+
+    if (
+        nextIndex <
+        VOICE_AUTO_REARM_DELAYS_MS.length
+    ) {
+        voiceAutoRearmTimer = setTimeout(
+            () => {
+                void runAutomaticVoiceRearmAttempt(
+                    sequence,
+                    nextIndex,
+                    reason,
+                );
+            },
+            VOICE_AUTO_REARM_DELAYS_MS[nextIndex],
+        );
+
+        return;
+    }
+
+    // Safari / iPadOSが自動play()を拒否した場合だけ、従来の1タップを残す。
+    showVoiceRearmButton();
+}
+
+
+/**
+ * visibility / pageshow / focus / Audio Session復帰を1本化する。
+ */
+function scheduleAutomaticVoiceRearm(
+    reason,
+) {
+    if (
+        document.visibilityState !== "visible" ||
+        !state.runtime.started ||
+        state.runtime.voiceMuted ||
+        !voiceRearmRequired
+    ) {
+        return;
+    }
+
+    // visibilitychange / pageshow / focus が連続しても、同じ復帰処理を
+    // 重ねて開始しない。
+    if (
+        voiceAutoRearmTimer ||
+        voiceAutoRearmInFlight
+    ) {
+        return;
+    }
+
+    clearAutomaticVoiceRearmSchedule();
+
+    const sequence =
+        voiceAutoRearmSequence;
+
+    voiceAutoRearmTimer = setTimeout(
+        () => {
+            void runAutomaticVoiceRearmAttempt(
+                sequence,
+                0,
+                reason,
+            );
+        },
+        VOICE_AUTO_REARM_DELAYS_MS[0],
+    );
+}
+
+
+function handleVoiceForegroundResume(
+    reason,
+) {
+    if (
+        document.visibilityState !== "visible"
+    ) {
+        return;
+    }
+
+    voiceLifecycleSuspended = false;
+
+    if (!state.runtime.started) {
+        return;
+    }
+
+    void requestWakeLock();
+
+    if (state.runtime.voiceMuted) {
+        hideVoiceRearmButton();
+        return;
+    }
+
+    scheduleAutomaticVoiceRearm(
+        reason,
+    );
+}
+
+
+function handleVoiceAudioSessionStateChange() {
+    if (!("audioSession" in navigator)) {
+        return;
+    }
+
+    const sessionState =
+        navigator.audioSession.state;
+
+    console.log(
+        "[VOICE] audio session state",
+        sessionState,
+    );
+
+    if (sessionState === "interrupted") {
+        suspendVoiceForLifecycle(
+            "audio-session",
+        );
+        return;
+    }
+
+    if (
+        !voiceAutoRearmInFlight &&
+        voiceRearmRequired
+    ) {
+        handleVoiceForegroundResume(
+            "audio-session",
+        );
+    }
+}
+
+
+/**
+ * 音量を0.0～1.0へ収める
+ */
+function clampVoiceVolume(value) {
+    const n = Number(value);
+
+    if (!Number.isFinite(n)) {
+        return 1.0;
+    }
+
+    return Math.min(Math.max(n, 0), 1);
+}
+
+
+/**
+ * 文末の句読点を除く
+ *
+ * 例:
+ * 「案内を開始します。」→「案内を開始します」
+ */
+function removeVoiceEndPunctuation(text) {
+    return String(text || "")
+        .trim()
+        .replace(/[。．.!！?？]+$/u, "");
+}
+
+
+/**
+ * 案内文を録音音声の文節単位へ分割する
+ *
+ * 例:
+ * 「次は石神井公園、3番、停車」
+ *  ↓
+ * ["次は", "石神井公園", "3番", "停車"]
+ *
+ * 「停車、8両、奥」
+ *  ↓
+ * ["停車", "8両", "奥"]
+ */
+function splitSpeechIntoVoiceSegments(text) {
+    const original = String(text || "").trim();
+
+    if (!original) {
+        return [];
+    }
+
+    // 固定複合文節は分割しない
+    if (VOICE_ATOMIC_PHRASES.has(original)) {
+        return [original];
+    }
+
+    const withoutEndPunctuation = removeVoiceEndPunctuation(original);
+
+    if (VOICE_ATOMIC_PHRASES.has(withoutEndPunctuation)) {
+        return [withoutEndPunctuation];
+    }
+
+    const commaParts = withoutEndPunctuation
+        .split(/[、，,]/u)
+        .map((part) => part.trim())
+        .filter(Boolean);
+
+    const result = [];
+
+    for (const part of commaParts) {
+        // 「次は石神井公園」のような部分を、
+        // 「次は」と「石神井公園」に分ける
+        if (part.startsWith("次は") && part.length > 2) {
+            result.push("次は");
+
+            const stationName = part.slice(2).trim();
+
+            if (stationName) {
+                result.push(stationName);
+            }
+
+            continue;
+        }
+
+        result.push(part);
+    }
+
+    return result;
+}
+
+
+/**
+ * 1文節に対して試す音声ファイル名の候補を返す
+ */
+function getVoiceFileNameCandidates(segment) {
+    const text = String(segment || "").trim();
+
+    if (!text) {
+        return [];
+    }
+
+    const sourceCandidates =
+        VOICE_FILE_ALIASES[text] &&
+        Array.isArray(VOICE_FILE_ALIASES[text])
+            ? VOICE_FILE_ALIASES[text]
+            : [text];
+
+    const result = [];
+
+    for (const candidate of sourceCandidates) {
+        const exact = String(candidate || "").trim();
+        const withoutPunctuation = removeVoiceEndPunctuation(exact);
+
+        if (exact && !result.includes(exact)) {
+            result.push(exact);
+        }
+
+        if (
+            withoutPunctuation &&
+            !result.includes(withoutPunctuation)
+        ) {
+            result.push(withoutPunctuation);
+        }
+    }
+
+    return result;
+}
+
+
+/**
+ * 日本語を含むファイル名をURLへ変換する
+ */
+function getVoiceFileUrl(fileName) {
+    const url = (
+        VOICE_BASE_PATH +
+        encodeURIComponent(fileName) +
+        ".mp3"
+    );
+
+    // 準備完了済みの録音音声は、音声キャッシュの版をURLにも付与する。
+    // 更新後に旧版のHTTPキャッシュと混在せず、Service Workerの完全保存済み
+    // キャッシュだけを確実に参照する。
+    if (!isVoiceCacheReady()) {
+        return url;
+    }
+
+    return (
+        `${url}?${VOICE_CACHE_VERSION_QUERY}=` +
+        encodeURIComponent(voiceCacheState.version)
+    );
+}
+
+
+/**
+ * 続く文節の録音音声を標準のリソースヒントで先読みする。
+ *
+ * HTMLAudioElementを増やさず、同じ1要素の次回src切替時に
+ * キャッシュ済みのデータを使えるようにする。非対応ブラウザでは
+ * ヒントが無視されるだけで、通常の再生処理には影響しない。
+ */
+function preloadRecordedVoiceUrl(url) {
+    if (
+        !url ||
+        voicePreloadLinks.has(url) ||
+        !document.head ||
+        typeof document.createElement !== "function"
+    ) {
+        return;
+    }
+
+    try {
+        const link = document.createElement("link");
+
+        link.rel = "preload";
+        link.as = "audio";
+        link.type = "audio/mpeg";
+        link.href = url;
+
+        document.head.appendChild(link);
+        voicePreloadLinks.set(url, link);
+
+        while (
+            voicePreloadLinks.size >
+            VOICE_PRELOAD_CACHE_LIMIT
+        ) {
+            const oldestUrl =
+                voicePreloadLinks.keys().next().value;
+            const oldestLink =
+                voicePreloadLinks.get(oldestUrl);
+
+            voicePreloadLinks.delete(oldestUrl);
+
+            if (
+                oldestLink &&
+                typeof oldestLink.remove === "function"
+            ) {
+                oldestLink.remove();
+            }
+        }
+    } catch (error) {
+        // preloadは再生の補助なので、失敗しても案内を妨げない。
+    }
+}
+
+
+function preloadRecordedVoiceSegments(segments) {
+    for (const segment of segments) {
+        const candidates =
+            getVoiceFileNameCandidates(segment);
+        const fileName = candidates[0];
+
+        if (!fileName) {
+            continue;
+        }
+
+        preloadRecordedVoiceUrl(
+            getVoiceFileUrl(fileName),
+        );
+    }
+}
+
+
+/**
+ * 1つの録音音声ファイルをHTMLAudioElementで再生する。
+ *
+ * iPadOS / Safariでバックグラウンド復帰後にWeb Audioが無音になる
+ * 問題を避けるため、AudioContextは使用しない。
+ */
+async function playRecordedVoiceFile(
+    url,
+    volume,
+) {
+    // バックグラウンド中は再生しない。
+    if (
+        document.visibilityState !== "visible"
+    ) {
+        return "cancelled";
+    }
+
+    const audio =
+        getRecordedVoiceAudio();
+
+
+    return new Promise(async (resolve) => {
+        let finished = false;
+
+
+        function cleanup() {
+            audio.onended = null;
+            audio.onerror = null;
+            audio.onplaying = null;
+
+            if (
+                activeRecordedVoiceFinish === finish
+            ) {
+                activeRecordedVoiceFinish = null;
+            }
+        }
+
+
+        function finish(status) {
+            if (finished) {
+                return;
+            }
+
+            finished = true;
+
+            clearTimeout(safetyTimer);
+
+            cleanup();
+
+            resolve(status);
+        }
+
+
+        // 前の録音音声を止める。
+        try {
+            audio.pause();
+        } catch (error) {
+            // 無視
+        }
+
+
+        audio.src = url;
+        audio.volume =
+            clampVoiceVolume(
+                volume,
+            );
+        audio.currentTime = 0;
+
+        // srcの差し替え自体が新しいメディアの読み込みを開始する。
+        // 文節ごとにload()でデコーダを初期化し直さず、再生間隔の
+        // ばらつきと余分な待ち時間を抑える。
+
+
+        audio.onplaying = () => {
+            console.log(
+                "[VOICE HTML AUDIO PLAYING]",
+                url,
+            );
+
+            voiceRearmRequired = false;
+            hideVoiceRearmButton();
+        };
+
+
+        audio.onended = () => {
+            finish("played");
+        };
+
+
+        audio.onerror = () => {
+            console.warn(
+                "[VOICE HTML AUDIO ERROR]",
+                url,
+                audio.error,
+            );
+
+            finish("missing");
+        };
+
+
+        // 音声キューを永久停止させない。
+        const safetyTimer =
+            setTimeout(() => {
+                console.warn(
+                    "[VOICE HTML AUDIO TIMEOUT]",
+                    url,
+                );
+
+                try {
+                    audio.pause();
+                } catch (error) {
+                    // 無視
+                }
+
+                finish("failed");
+
+            }, 15000);
+
+
+        // バックグラウンド移行時に即時解放できるよう保持する。
+        activeRecordedVoiceFinish = finish;
+
+
+        try {
+            const playPromise =
+                audio.play();
+
+
+            if (
+                playPromise &&
+                typeof playPromise.then === "function"
+            ) {
+                await playPromise;
+            }
+
+
+        } catch (error) {
+            console.warn(
+                "[VOICE HTML AUDIO PLAY FAILED]",
+                error && error.name,
+                error && error.message,
+            );
+
+
+            // iPadOSの自動再生制限に掛かった場合は、
+            // 明示的なユーザー操作を要求する。
+            if (
+                error &&
+                error.name === "NotAllowedError"
+            ) {
+                voiceRearmRequired = true;
+                showVoiceRearmButton();
+
+                finish("blocked");
+                return;
+            }
+
+
+            finish("failed");
+        }
+    });
+}
+
+
+/**
+ * 文節に対応する録音音声を探して再生する
+ *
+ * 戻り値:
+ * played
+ * missing
+ * failed
+ * blocked
+ * cancelled
+ */
+async function playRecordedVoiceSegment(
+    segment,
+    volume,
+) {
+    const candidates =
+        getVoiceFileNameCandidates(
+            segment,
+        );
+
+
+    let hadFailure = false;
+
+
+    for (
+        const fileName of candidates
+    ) {
+        const url =
+            getVoiceFileUrl(
+                fileName,
+            );
+
+
+        const result =
+            await playRecordedVoiceFile(
+                url,
+                volume,
+            );
+
+
+        if (result === "played") {
+            return "played";
+        }
+
+
+        if (
+            result === "blocked" ||
+            result === "cancelled"
+        ) {
+            return result;
+        }
+
+
+        if (result === "failed") {
+            hadFailure = true;
+
+            // 別名候補があれば、
+            // そちらも一応試す。
+            continue;
+        }
+    }
+
+
+    return hadFailure
+        ? "failed"
+        : "missing";
+}
+
+
+/**
+ * 録音音声がない場合に、従来の合成音声を再生する
+ */
+async function playSyntheticVoiceSegment(text, volume) {
+    if (
+        typeof SpeechSynthesisUtterance === "undefined" ||
+        !window.speechSynthesis
+    ) {
+        return;
+    }
+
+    // バックグラウンド中には発話要求を入れない。
+    if (
+        document.visibilityState !== "visible"
+    ) {
+        return;
+    }
+
+    const synth =
+        window.speechSynthesis;
+
+
+    // 前回の発話がSafari内部に残っている場合に備えてリセットする。
+    try {
+        synth.cancel();
+        synth.resume();
+    } catch (error) {
+        console.warn(
+            "[VOICE] speechSynthesis初期化失敗:",
+            error,
+        );
+    }
+
+
+    // cancel直後のspeakを無視するSafariへの対策。
+    await new Promise((resolve) => {
+        setTimeout(resolve, 80);
+    });
+
+
+    if (
+        document.visibilityState !== "visible"
+    ) {
+        return;
+    }
+
+
+    return new Promise((resolve) => {
+        const utter =
+            new SpeechSynthesisUtterance(
+                text,
+            );
+
+        let finished = false;
+
+
+        function finish() {
+            if (finished) {
+                return;
+            }
+
+            finished = true;
+
+            clearTimeout(safetyTimer);
+
+            utter.onend = null;
+            utter.onerror = null;
+
+            resolve();
+        }
+
+
+        utter.lang = "ja-JP";
+        utter.volume =
+            clampVoiceVolume(
+                volume,
+            );
+
+
+        utter.onend = () => {
+            finish();
+        };
+
+
+        utter.onerror = (event) => {
+            console.warn(
+                "[VOICE] 合成音声エラー:",
+                event.error,
+                text,
+            );
+
+            try {
+                synth.cancel();
+            } catch (error) {
+                // 無視
+            }
+
+            finish();
+        };
+
+
+        const safetyTimer =
+            setTimeout(() => {
+                console.warn(
+                    "[VOICE] 合成音声がタイムアウトしたためリセット:",
+                    text,
+                );
+
+                try {
+                    synth.cancel();
+                    synth.resume();
+                } catch (error) {
+                    // 無視
+                }
+
+                finish();
+
+            }, 6000);
+
+
+        try {
+            synth.resume();
+            synth.speak(utter);
+
+        } catch (error) {
+            console.warn(
+                "合成音声の再生に失敗しました。",
+                text,
+                error,
+            );
+
+            try {
+                synth.cancel();
+            } catch (e) {
+                // 無視
+            }
+
+            finish();
+        }
+    });
+}
+
+
+/**
+ * 1つの案内文を、文節ごとに順番に再生する
+ *
+ * 録音音声あり:
+ *   MP3をHTMLAudioElementで再生
+ *
+ * 録音音声なし:
+ *   その文節だけ合成音声で再生
+ */
+async function playSpeechText(
+    text,
+    volume,
+    playbackGeneration = voicePlaybackGeneration,
+) {
+    // バックグラウンド中の古いキューは即時破棄する。
+    if (
+        document.visibilityState !== "visible" ||
+        playbackGeneration !== voicePlaybackGeneration ||
+        voiceRearmRequired
+    ) {
+        return;
+    }
+
+    // ==========================================
+    // 合成音声モード
+    // ==========================================
+    //
+    // MP3は一切使用しない。
+    // 従来どおり案内文全体を1回の合成音声として発話する。
+    if (state.config.voiceMode === "synthetic") {
+        await playSyntheticVoiceSegment(
+            text,
+            volume,
+        );
+
+        return;
+    }
+
+
+    // ==========================================
+    // 録音音声モード
+    // ==========================================
+    //
+    // 文節ごとにMP3を探す。
+    // MP3がない文節だけ合成音声へフォールバックする。
+
+    const segments =
+        splitSpeechIntoVoiceSegments(text);
+
+    // 現在文節と後続文節を先読みして、文節終了後のsrc切替を短縮する。
+    // 実再生は従来どおり、persistentなHTMLAudioElement 1個だけで行う。
+    preloadRecordedVoiceSegments(segments);
+
+
+    for (const segment of segments) {
+        // キューへ登録された後にミュートされた場合にも対応
+        if (
+            state.runtime.voiceMuted ||
+            playbackGeneration !== voicePlaybackGeneration ||
+            voiceRearmRequired
+        ) {
+            return;
+        }
+
+
+        const recordedResult =
+            await playRecordedVoiceSegment(
+                segment,
+                volume,
+            );
+
+
+        if (
+            playbackGeneration !== voicePlaybackGeneration ||
+            recordedResult === "blocked" ||
+            recordedResult === "cancelled"
+        ) {
+            return;
+        }
+
+
+        if (recordedResult === "played") {
+            continue;
+        }
+
+
+        if (
+            recordedResult === "missing" &&
+            !missingVoiceWarningCache.has(segment)
+        ) {
+            missingVoiceWarningCache.add(segment);
+
+            console.info(
+                `録音音声が見つからないため、合成音声を使用します: ${segment}`,
+            );
+        }
+
+
+        // バックグラウンドへ移動した場合は、
+        // その案内の残りを再生しない。
+        if (
+            document.visibilityState !== "visible" ||
+            playbackGeneration !== voicePlaybackGeneration ||
+            voiceRearmRequired
+        ) {
+            return;
+        }
+
+        // MP3がない、または再生失敗した文節だけ
+        // 合成音声を使用する
+        await playSyntheticVoiceSegment(
+            segment,
+            volume,
+        );
+    }
+}
+
+
+/**
+ * 従来の発話条件を維持しながら、音声再生キューへ追加する
+ */
 function speakOnce(key, text) {
     const rt = state.runtime;
     const k = String(key || "");
 
-    // ★ 案内開始前は原則しゃべらない
-    //   ただし start_guidance は「開始ボタン押下中の音声初期化」として許可
-    if (!rt.started && k !== "start_guidance") return;
+    // ★ 音量テストかどうか
+    const isVolumeTest =
+        k.startsWith("test_volume_");
 
-    // ★ 地下モード中は次停車駅表示を消す
-    //   地下モード中は、BAND2には何も表示しない
+    // ★ iPadでバックグラウンド中は新しい音声をキューへ入れない
+    if (
+        document.visibilityState !== "visible" &&
+        !isVolumeTest
+    ) {
+        return;
+    }
+
+    // 案内開始前は原則しゃべらない
+    // ただし、
+    // ・案内開始音声
+    // ・音量テスト
+    // は案内開始前でも許可する
+    if (
+        !rt.started &&
+        k !== "start_guidance" &&
+        !isVolumeTest
+    ) {
+        return;
+    }
+
+    // 地下モード中はBAND2を消し、
+    // 地下用・音量テスト・案内開始以外の音声を止める
     if (rt.undergroundMode) {
         clearNextStopDisplay();
 
@@ -262,51 +2201,72 @@ function speakOnce(key, text) {
         }
     }
 
-    if (rt.voiceMuted) return;
+    if (rt.voiceMuted) {
+        return;
+    }
+
+    // 復帰処理が終わる前に新しい案内を同じAudio要素へ流さない。
+    // 自動再開に失敗した場合は、誤った時点で古い案内を再生せず、
+    // 従来の「音声再開」ボタンで次回以降の案内を復旧する。
+    if (
+        voiceRearmRequired &&
+        !isVolumeTest
+    ) {
+        return;
+    }
 
     const now = Date.now();
 
-    // ★ 案内開始から10秒間は「start_guidance」以外の音声をミュート
+    // 案内開始から10秒間は、開始音声以外を抑止
     if (
         k !== "start_guidance" &&
+        !isVolumeTest &&
         rt.muteUntil &&
         now < rt.muteUntil
     ) {
         return;
     }
 
+    // 同じキーは30秒間再生しない
     const last = rt.lastSpoken[k] || 0;
-    if (now - last < 30000) return; // 30秒抑止
+
+    if (now - last < 30000) {
+        return;
+    }
+
     rt.lastSpoken[k] = now;
 
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = "ja-JP";
+    const volume =
+        clampVoiceVolume(
+            state.config.voiceVolume,
+        );
 
-    // ★ 音量反映
-    //   start_guidance（案内を開始します。）だけは最小音量で発話
-    let vol;
-    if (k === "start_guidance") {
-        vol = 0.01;
-    } else {
-        vol = state.config.voiceVolume;
-    }
+    const playbackGeneration =
+        voicePlaybackGeneration;
 
-    if (rt.voiceMuted) {
-        vol = 0;
-    }
+    // Promiseキューに追加し、複数案内の重複再生を防止
+    voicePlaybackQueue = voicePlaybackQueue
+        .catch((error) => {
+            console.warn(
+                "直前の音声再生処理でエラーが発生しました。",
+                error,
+            );
+        })
+        .then(() => {
+            if (
+                playbackGeneration !== voicePlaybackGeneration ||
+                voiceRearmRequired ||
+                document.visibilityState !== "visible"
+            ) {
+                return;
+            }
 
-    utter.volume =
-        typeof vol === "number" ? Math.min(Math.max(vol, 0), 1) : 1.0;
-
-    // ★ 一部ブラウザで停止状態のままになる対策
-    try {
-        speechSynthesis.resume();
-    } catch (e) {
-        console.warn("speechSynthesis.resume failed:", e);
-    }
-
-    speechSynthesis.speak(utter);
-
+            return playSpeechText(
+                text,
+                volume,
+                playbackGeneration,
+            );
+        });
 }
 
 // ★ 列車番号と運転日区分から「回送A」「臨時B」などを取得
@@ -1187,6 +3147,27 @@ function screenStart() {
     const btnBegin = el("button", { class: "btn", id: "btn-begin" }, "開始");
     const btnCancel = el("button", { class: "btn secondary", id: "btn-cancel" }, "中止");
 
+    const voiceCacheStatus = el(
+        "div",
+        {
+            class: "voice-cache-status voice-cache-checking",
+            id: "voiceCacheStatus",
+            "aria-live": "polite",
+        },
+        "録音音声を確認しています…",
+    );
+
+    const btnVoiceCacheRetry = el(
+        "button",
+        {
+            class: "btn secondary voice-cache-retry",
+            id: "btn-voice-cache-retry",
+            type: "button",
+            style: "display:none;",
+        },
+        "音声データを再試行",
+    );
+
     // ★ 下り列車専用「地下起動」ボタン（赤）
     const btnUnderground = el(
         "button",
@@ -1207,11 +3188,19 @@ function screenStart() {
     // ★ 開始画面にも GPS 状態表示欄を追加
     const gpsNotes = el("div", { class: "notes", id: "gpsStatusStart" }, "");
 
-    root.append(center, gpsNotes);
+    root.append(
+        center,
+        voiceCacheStatus,
+        btnVoiceCacheRetry,
+        gpsNotes,
+    );
 
     // screen-start 用の参照
     root._gpsStatus = gpsNotes;
+    root._btnBegin = btnBegin;
     root._btnUnderground = btnUnderground;
+    root._voiceCacheStatus = voiceCacheStatus;
+    root._btnVoiceCacheRetry = btnVoiceCacheRetry;
 
     // ★ 設定された方向に応じて「地下起動」ボタンの表示/非表示を切り替えるヘルパー
     root._updateUndergroundButtonVisibility = () => {
@@ -1223,9 +3212,25 @@ function screenStart() {
 
     // 初期状態反映
     root._updateUndergroundButtonVisibility();
+    updateVoiceCacheStartControls();
 
     root.onclick = (e) => {
+        if (e.target.id === "btn-voice-cache-retry") {
+            void initializeVoiceCache();
+            return;
+        }
+
         if (e.target.id === "btn-begin") {
+            if (!isVoiceCacheReady()) {
+                updateVoiceCacheStartControls();
+                return;
+            }
+
+            // ★ iPadのユーザー操作中に音声セッションを初期化・再許可する
+            configureVoiceAudioSession();
+            getRecordedVoiceAudio();
+            void rearmVoiceFromUserGesture();
+
             // ダイヤ上の基本停車駅から通過駅リストを構築
             buildPassStationList();
 
@@ -1241,6 +3246,16 @@ function screenStart() {
             document.getElementById("screen-settings").classList.add("active");
 
         } else if (e.target.id === "btn-underground-start") {
+            if (!isVoiceCacheReady()) {
+                updateVoiceCacheStartControls();
+                return;
+            }
+
+            // ★ iPadのユーザー操作中に音声セッションを初期化・再許可する
+            configureVoiceAudioSession();
+            getRecordedVoiceAudio();
+            void rearmVoiceFromUserGesture();
+
             // ★ 地下起動ボタン：有楽町線地下モードで案内開始（下り列車想定）
             buildPassStationList();
 
@@ -1439,6 +3454,7 @@ function screenGuidance() {
                 el("button", { class: "btn secondary", id: "m-type" }, "種別変更"),
                 el("button", { class: "btn secondary", id: "m-train" }, "列番変更"),
                 el("button", { class: "btn secondary", id: "m-volume" }, "音量設定・テスト"),
+                el("button", { class: "btn secondary", id: "m-voice" }, "音声変更"),
                 el("button", { class: "btn secondary", id: "m-reset" }, "地点リセット"),
                 el("button", { class: "btn secondary", id: "m-info" }, "運行情報"),
                 el("button", { class: "btn secondary", id: "m-underground" }, "強制地下"),
@@ -1507,6 +3523,7 @@ function screenGuidance() {
     modal.querySelector("#m-stop").onclick = () => openStopList();
     modal.querySelector("#m-train").onclick = () => openTrainChange();
     modal.querySelector("#m-volume").onclick = () => openVolumePanel();
+    modal.querySelector("#m-voice").onclick = () => openVoiceModePanel();
     modal.querySelector("#m-info").onclick = () => openOperationInfo();
 
     modal.querySelector("#m-reset").onclick = () => {
@@ -1535,6 +3552,12 @@ function screenGuidance() {
                 root._btnVoiceMute.classList.add("muted");
             } else {
                 root._btnVoiceMute.classList.remove("muted");
+
+                // 復帰中に利用者がミュート解除した場合、このクリックを
+                // iPadOSの音声再許可ジェスチャーとしても利用する。
+                if (voiceRearmRequired) {
+                    void rearmVoiceFromUserGesture();
+                }
             }
         };
     }
@@ -1878,6 +3901,154 @@ function openStopList() {
     panel.appendChild(wrap);
 }
 
+// 音声方式変更
+function openVoiceModePanel() {
+    const modal = document.getElementById("menuModal");
+    const panel = modal.querySelector(".panel");
+    const kind = "voice-mode";
+
+    // 既に同じサブ画面が開いていれば閉じる
+    const existing = panel.querySelector(
+        `.menu-subpanel[data-kind="${kind}"]`,
+    );
+
+    if (existing) {
+        existing.remove();
+        return;
+    }
+
+    // 他のサブ画面は閉じる
+    panel.querySelectorAll(".menu-subpanel").forEach((el) => el.remove());
+
+    // 念のため未設定の場合は録音音声を初期値とする
+    if (
+        state.config.voiceMode !== "recorded" &&
+        state.config.voiceMode !== "synthetic"
+    ) {
+        state.config.voiceMode = "recorded";
+    }
+
+    const status = el(
+        "div",
+        {
+            class: "row",
+            style: "font-weight:700;",
+        },
+        state.config.voiceMode === "synthetic"
+            ? "現在：合成音声"
+            : "現在：録音音声",
+    );
+
+    const recordedBtn = el(
+        "button",
+        {
+            class:
+                "btn secondary" +
+                (state.config.voiceMode === "recorded"
+                    ? " active-selected"
+                    : ""),
+            type: "button",
+            style: "width:100%;",
+        },
+        "録音音声",
+    );
+
+    const syntheticBtn = el(
+        "button",
+        {
+            class:
+                "btn secondary" +
+                (state.config.voiceMode === "synthetic"
+                    ? " active-selected"
+                    : ""),
+            type: "button",
+            style: "width:100%;",
+        },
+        "合成音声",
+    );
+
+    // ボタン表示を更新
+    function updateVoiceModeDisplay() {
+        const isRecorded =
+            state.config.voiceMode === "recorded";
+
+        recordedBtn.classList.toggle(
+            "active-selected",
+            isRecorded,
+        );
+
+        syntheticBtn.classList.toggle(
+            "active-selected",
+            !isRecorded,
+        );
+
+        status.textContent =
+            isRecorded
+                ? "現在：録音音声"
+                : "現在：合成音声";
+    }
+
+    recordedBtn.onclick = () => {
+        state.config.voiceMode = "recorded";
+        updateVoiceModeDisplay();
+
+        console.log(
+            "[VOICE MODE] recorded",
+        );
+    };
+
+    syntheticBtn.onclick = () => {
+        state.config.voiceMode = "synthetic";
+        updateVoiceModeDisplay();
+
+        console.log(
+            "[VOICE MODE] synthetic",
+        );
+    };
+
+    const wrap = el(
+        "div",
+        {
+            class: "menu-subpanel",
+            "data-kind": kind,
+        },
+        [
+            el("hr", { class: "sep" }),
+
+            el(
+                "h3",
+                {},
+                "音声変更",
+            ),
+
+            status,
+
+            el(
+                "div",
+                {
+                    class: "row",
+                    style: "display:grid;grid-template-columns:1fr 1fr;gap:8px;",
+                },
+                [
+                    recordedBtn,
+                    syntheticBtn,
+                ],
+            ),
+
+            el(
+                "div",
+                {
+                    class: "small",
+                    style: "margin-top:8px;",
+                },
+                "録音音声ではMP3を優先し、音声ファイルがない場合のみ合成音声を使用します。",
+            ),
+        ],
+    );
+
+    panel.appendChild(wrap);
+}
+
 // 音量設定・テスト
 function openVolumePanel() {
     const modal = document.getElementById("menuModal");
@@ -1921,11 +4092,86 @@ function openVolumePanel() {
         state.config.voiceVolume = Math.min(Math.max(v / 100, 0), 1);
     };
 
-    const testBtn = el("button", { class: "btn" }, "テスト音声を再生");
-    testBtn.onclick = () => {
-        // ★ テストは毎回鳴らしたいのでキーをユニークにする
-        const key = "test_volume_" + Date.now();
-        speakOnce(key, "これは音量テストです。");
+    const testBtn = el(
+        "button",
+        {
+            class: "btn",
+            type: "button",
+        },
+        "テスト音声を再生",
+    );
+
+    testBtn.onclick = async () => {
+        const text = "これは音量テストです。";
+
+        const volume =
+            clampVoiceVolume(
+                state.config.voiceVolume,
+            );
+
+
+        // ======================================
+        // 合成音声モード
+        // ======================================
+        if (state.config.voiceMode === "synthetic") {
+            console.log(
+                "[VOICE TEST] synthetic",
+            );
+
+            await playSyntheticVoiceSegment(
+                text,
+                volume,
+            );
+
+            return;
+        }
+
+
+        // ======================================
+        // 録音音声モード
+        // ======================================
+
+        console.log(
+            "[VOICE TEST START]",
+            {
+                mode: "recorded",
+                text,
+                volume,
+            },
+        );
+
+        configureVoiceAudioSession();
+        getRecordedVoiceAudio();
+
+        // テストボタン自体がユーザー操作なので、
+        // iPadの再生許可をここで取り直せる。
+        const recordedResult =
+            await playRecordedVoiceSegment(
+                text,
+                volume,
+            );
+
+        console.log(
+            "[VOICE TEST RESULT]",
+            recordedResult,
+        );
+
+        if (recordedResult === "played") {
+            voiceRearmRequired = false;
+            hideVoiceRearmButton();
+            return;
+        }
+
+        // 録音音声がなければ合成音声へフォールバック
+        console.warn(
+            "[VOICE TEST] MP3を再生できないため合成音声を使用します。",
+            recordedResult,
+        );
+
+        await playSyntheticVoiceSegment(
+            text,
+            volume,
+        );
     };
 
     const wrap = el(
@@ -2226,23 +4472,6 @@ function openTrainChange() {
 
 // ==== 停車パターン（ダイヤ上の基本停車駅） ====
 
-function baseIsStop(stationName) {
-    // まずダイヤ上の停車かどうか
-    let base = baseIsStopRaw(stationName);
-
-    // 回送・試運転・臨時など非客扱い列車で、
-    // 追加画面で選ばれた駅は「通常停車扱い」にする
-    if (isNonPassenger(state.config.type)) {
-        const extra = state.runtime.nonPassengerExtraStops;
-        if (extra && extra.has(stationName)) {
-            base = true;
-        }
-    }
-    return base;
-}
-
-// ==== 停車パターン（ダイヤ上の基本停車駅） ====
-
 function baseIsStopRawForType(stationName, type) {
     const info = state.datasets.stations[stationName];
     if (!info || !info.stopPatterns) return true; // 情報がなければ停車扱いにしておく
@@ -2275,15 +4504,8 @@ function baseIsStop(stationName) {
     return base;
 }
 
-function baseIsStopRaw(stationName) {
-    const info = state.datasets.stations[stationName];
-    if (!info || !info.stopPatterns) return true; // 情報がなければ停車扱いにしておく
-    const sp = info.stopPatterns;
-    return !!sp[state.config.type]; // 例: "快速急行" など
-}
-
 // ==== 停車駅/通過駅リスト生成（ダイヤ基準） ====
-function buildPassStationList() {
+function buildPassStationList(options = {}) {
     const stations = state.datasets.stations;
     const pass = [];
 
@@ -2300,8 +4522,55 @@ function buildPassStationList() {
     state.runtime.passStations = new Set(pass);
 
     // ★ 直前と同一列車番号の場合のみ、
-    //   前回の臨時停車・通過／着発線変更を復元する
-    restoreTrainScopedManualSettingsIfSameTrainNo();
+    //   前回の臨時停車・通過／着発線変更を復元する。
+    // ただし、途中駅で種別変更する場合は変更後種別の基本パターンを
+    // 優先するため、呼出側が明示的に復元を止められるようにする。
+    if (
+        options.restoreTrainScopedManualSettings !== false
+    ) {
+        restoreTrainScopedManualSettingsIfSameTrainNo();
+    }
+}
+
+
+/**
+ * 現在の基本停車パターンとの差分だけを、手動停車・通過として取り出す。
+ *
+ * passStationsには基本パターンと手動変更が同居しているため、途中駅で
+ * 種別を変える直前に差分化しておくことで、新種別の基本パターンを
+ * 再構築した後にも手動操作だけを引き継げる。
+ */
+function captureManualStopOverrides() {
+    const overrides = new Map();
+    const stations = state.datasets.stations || {};
+    const passStations =
+        state.runtime.passStations || new Set();
+
+    for (const stationName of Object.keys(stations)) {
+        const baseStop = baseIsStop(stationName);
+        const currentStop = !passStations.has(stationName);
+
+        if (baseStop !== currentStop) {
+            overrides.set(stationName, currentStop);
+        }
+    }
+
+    return overrides;
+}
+
+
+function applyManualStopOverrides(overrides) {
+    if (!(overrides instanceof Map)) {
+        return;
+    }
+
+    for (const [stationName, shouldStop] of overrides) {
+        if (shouldStop) {
+            state.runtime.passStations.delete(stationName);
+        } else {
+            state.runtime.passStations.add(stationName);
+        }
+    }
 }
 
 // ==== 路線ごとの駅順（物理順） ====
@@ -2487,27 +4756,35 @@ function stationBelongsToLockedLine(name, lockedLine) {
 }
 
 
-// ★ 駅名から stationId を引く（stationID.json を全走査）
-//    → 駅名は「完全一致」のみで検索する
+// ★ 駅名から stationId を引く
+//    stationdata.csv の「名称」列と完全一致する駅だけ返す
 function getStationIdByName(name) {
-    const data = state.datasets.stationIds;
-    if (!data || !name) return null;
+    if (!name) return null;
 
-    const key = name.trim();
+    const key = String(name).trim();
+    const map = state.datasets.stationIdMap || {};
+
+    if (map[key]) {
+        return map[key];
+    }
+
+    // 念のため、旧 stationID.json 互換形式でも検索できるようにしておく
+    const data = state.datasets.stationIds;
+    if (!data) return null;
 
     for (const groupStations of Object.values(data)) {
         if (!Array.isArray(groupStations)) continue;
+
         for (const s of groupStations) {
             if (!s.stationName) continue;
 
-            const cand = s.stationName.trim();
-
-            // ★ 完全一致のみ
+            const cand = String(s.stationName).trim();
             if (cand === key) {
-                return s.stationId;
+                return s.stationId || null;
             }
         }
     }
+
     return null;
 }
 
@@ -3383,12 +5660,62 @@ function releaseWakeLock() {
 		});
 }
 
-// ★ フォアグラウンド復帰時に、案内中なら再度 Wake Lock を取得
-document.addEventListener("visibilitychange", () => {
-	if (document.visibilityState === "visible" && state.runtime.started) {
-		requestWakeLock();
-	}
-});
+// ★ iPad：バックグラウンド・別アプリ切替からの復帰対策
+document.addEventListener(
+    "visibilitychange",
+    () => {
+        if (
+            document.visibilityState !== "visible"
+        ) {
+            console.log(
+                "[VOICE] background",
+            );
+
+            suspendVoiceForLifecycle(
+                "visibility-hidden",
+            );
+
+            return;
+        }
+
+        console.log(
+            "[VOICE] foreground",
+        );
+
+        handleVoiceForegroundResume(
+            "visibility-visible",
+        );
+    },
+);
+
+// iPadOSがページをBack/Forward Cacheから戻した場合や、
+// visibilitychangeが省略された復帰経路も同じ処理へ集約する。
+window.addEventListener(
+    "pagehide",
+    () => {
+        suspendVoiceForLifecycle(
+            "pagehide",
+        );
+    },
+);
+
+window.addEventListener(
+    "pageshow",
+    () => {
+        handleVoiceForegroundResume(
+            "pageshow",
+        );
+    },
+);
+
+window.addEventListener(
+    "focus",
+    () => {
+        handleVoiceForegroundResume(
+            "focus",
+        );
+    },
+);
 
 let clockTimer = null;
 let delayTimer = null;   // ★ 遅延更新用
@@ -3454,6 +5781,9 @@ function stopGpsWatch() {
 function startGuidance() {
     // ★ runtime のショートカット
     const rt = state.runtime;
+
+    clearAutomaticVoiceRearmSchedule();
+    voiceLifecycleSuspended = false;
 
     // ★ 案内開始時は一時ミュート解除
     rt.voiceMuted = false;
@@ -3533,8 +5863,8 @@ function startGuidance() {
 
     renderGuidance();
 
-    // ★ 開始ボタン押下中に一度発話し、ブラウザの音声合成を初期化する
-    speakOnce("start_guidance", "案内を開始します。");
+    // ★ 開始音声は開始ボタン／地下起動ボタンのユーザー操作内で
+    //   rearmVoiceFromUserGesture() が直接再生する。
 
     // 時計表示
     clockTimer = setInterval(() => {
@@ -3562,6 +5892,25 @@ function stopGuidance() {
     rt.started = false;
     rt.voiceMuted = false;
     releaseWakeLock();
+
+    // ★ 音声系も案内終了時に完全停止
+    clearAutomaticVoiceRearmSchedule();
+    invalidateVoicePlaybackQueue();
+    stopRecordedVoicePlayback(
+        "cancelled",
+        true,
+    );
+    hideVoiceRearmButton();
+    voiceRearmRequired = false;
+    voiceLifecycleSuspended = false;
+
+    if (window.speechSynthesis) {
+        try {
+            window.speechSynthesis.cancel();
+        } catch (error) {
+            // 無視
+        }
+    }
 
     if (clockTimer) {
         clearInterval(clockTimer);
@@ -4729,6 +7078,11 @@ function applyMidTrainChange() {
     const cfg2 = state.config.second || {};
     if (!state.config.endChange || !cfg2.trainNo) return;
 
+    // 変更前種別の基本パターンとの差分だけを手動操作として保存する。
+    // 同一列車番号でも、前半種別の通過駅一覧そのものは引き継がない。
+    const manualStopOverrides =
+        captureManualStopOverrides();
+
     // 列車情報を後半列車に上書き
     state.config.trainNo = cfg2.trainNo || state.config.trainNo;
     state.config.type    = cfg2.type    || state.config.type;
@@ -4740,8 +7094,14 @@ function applyMidTrainChange() {
         state.runtime.nonPassengerExtraStopsSecond || []
     );
 
-    // 種別が変わるので停車パターンを再構築
-    buildPassStationList();
+    // 種別が変わるので停車パターンを再構築する。
+    // この場面では、同一列番用の旧スナップショットで上書きしない。
+    buildPassStationList({
+        restoreTrainScopedManualSettings: false,
+    });
+
+    // 基本パターンは変更後種別を使い、手動で変えた停車・通過だけ戻す。
+    applyManualStopOverrides(manualStopOverrides);
 
     state.runtime.midChangePending        = false;
     state.runtime.midChangeApplied        = true;
@@ -5421,7 +7781,7 @@ function renderNonPassengerExtraStopsScreen() {
     const stations = state.datasets.stations;
     if (!stations) {
         container.appendChild(
-            el("div", { class: "row" }, "stations.json が読み込まれていません。"),
+            el("div", { class: "row" }, "stationdata.csv が読み込まれていません"),
         );
         return;
     }
@@ -5481,6 +7841,7 @@ function renderNonPassengerExtraStopsScreen() {
 window.addEventListener("load", async () => {
 	await loadData();
 	init();
+	void initializeVoiceCache();
 });
 
 
